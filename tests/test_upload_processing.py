@@ -15,6 +15,30 @@ from upload_processing import (
     warehouse_region,
 )
 
+TEST_WAREHOUSE_POLICY = {
+    "pickup_method_numbers": [1, 2, 3, 4],
+    "standard_regions": ["TX", "PHX", "ID", "IL"],
+    "local_regions": ["LAS", "HOUSTON"],
+    "local_warehouse_names": {
+        "LAS": "LAS_LOCAL_SALE",
+        "HOUSTON": "HOUSTON_LOCAL_SALE",
+    },
+    "warehouse_suffixes": {
+        "pickup": "_PICK_UP",
+        "sale": "_SALE",
+        "storage": "_STORAGE",
+    },
+    "ignored_markers": ["CENTRAL", "RUNNERPOOL", "REFURBISH", "PICKUPSALE"],
+}
+
+
+def eligible(warehouse, **kwargs):
+    return is_eligible_warehouse(
+        warehouse,
+        warehouse_policy=TEST_WAREHOUSE_POLICY,
+        **kwargs,
+    )
+
 
 class FakeUpload:
     def __init__(self, name, content):
@@ -27,16 +51,57 @@ class FakeUpload:
 
 class UploadProcessingTests(unittest.TestCase):
     def test_standard_sale_is_default_and_local_is_always_ignored(self):
-        self.assertTrue(is_eligible_warehouse("TX_SALE"))
-        self.assertFalse(is_eligible_warehouse("TX_STORAGE"))
-        self.assertTrue(is_eligible_warehouse("TX_STORAGE", include_storage=True))
-        self.assertFalse(is_eligible_warehouse("LAS_LOCAL_SALE"))
+        self.assertTrue(eligible("TX_SALE"))
+        self.assertFalse(eligible("TX_STORAGE"))
+        self.assertTrue(eligible("TX_STORAGE", include_storage=True))
+        self.assertFalse(eligible("LAS_LOCAL_SALE"))
         self.assertFalse(
-            is_eligible_warehouse(
+            eligible(
                 "HOUSTON_LOCAL_STORAGE", include_storage=True
             )
         )
-        self.assertFalse(is_eligible_warehouse("CENTRAL_HUB"))
+        self.assertFalse(eligible("CENTRAL_HUB"))
+        self.assertFalse(eligible("CENTRAL_SALE"))
+        self.assertFalse(eligible("TX_RUNNER_POOL_SALE"))
+        self.assertFalse(eligible("PHX_PICKUP_SALE"))
+        self.assertFalse(eligible("ID_REFURBISH_SALE"))
+        self.assertFalse(eligible("LA_SALE"))
+
+    def test_local_warehouse_requires_exact_explicit_selection(self):
+        selected = ["LAS_LOCAL_SALE"]
+        self.assertTrue(
+            eligible(
+                "LAS_LOCAL_SALE",
+                selected_local_warehouses=selected,
+            )
+        )
+        self.assertFalse(
+            eligible(
+                "HOUSTON_LOCAL_SALE",
+                selected_local_warehouses=selected,
+            )
+        )
+        self.assertFalse(
+            eligible(
+                "LAS_LOCAL_PICKUP",
+                selected_local_warehouses=["LAS_LOCAL_PICKUP"],
+            )
+        )
+
+    def test_delivery_method_controls_sale_or_pickup_inventory(self):
+        self.assertTrue(eligible("ID_PICK_UP", delivery_method="1) Pickup"))
+        self.assertFalse(eligible("ID_SALE", delivery_method="1) Pickup"))
+        self.assertTrue(eligible("ID_SALE", delivery_method="8) Any BOL"))
+        self.assertFalse(eligible("ID_PICK_UP", delivery_method="8) Any BOL"))
+
+    def test_pickup_sequence_uses_pickup_warehouses(self):
+        sequence = build_warehouse_sequence(
+            ["ID_SALE", "ID_PICK_UP", "PHX_PICK_UP"],
+            ["ID", "PHX"],
+            delivery_method="1) Customer Pickup",
+            warehouse_policy=TEST_WAREHOUSE_POLICY,
+        )
+        self.assertEqual(sequence, ["ID_PICK_UP", "PHX_PICK_UP"])
 
     def test_inventory_filter_reports_ignored_warehouses(self):
         inventory = pd.DataFrame(
@@ -54,6 +119,7 @@ class UploadProcessingTests(unittest.TestCase):
             inventory,
             "Warehouse",
             include_storage=True,
+            warehouse_policy=TEST_WAREHOUSE_POLICY,
         )
         self.assertEqual(
             filtered["Warehouse"].tolist(), ["TX_SALE", "TX_STORAGE"]
@@ -71,6 +137,7 @@ class UploadProcessingTests(unittest.TestCase):
             ],
             ["TX", "PHX"],
             include_storage=True,
+            warehouse_policy=TEST_WAREHOUSE_POLICY,
         )
         self.assertEqual(
             sequence,
@@ -81,9 +148,19 @@ class UploadProcessingTests(unittest.TestCase):
         sequence = build_warehouse_sequence(
             ["TX_STORAGE", "TX_SALE"],
             ["TX"],
+            warehouse_policy=TEST_WAREHOUSE_POLICY,
         )
         self.assertEqual(sequence, ["TX_SALE"])
         self.assertEqual(warehouse_region("TX_STORAGE"), "TX")
+
+    def test_explicit_local_warehouse_is_appended_to_sequence(self):
+        sequence = build_warehouse_sequence(
+            ["TX_SALE", "LAS_LOCAL_SALE", "HOUSTON_LOCAL_SALE"],
+            ["TX"],
+            selected_local_warehouses=["LAS_LOCAL_SALE"],
+            warehouse_policy=TEST_WAREHOUSE_POLICY,
+        )
+        self.assertEqual(sequence, ["TX_SALE", "LAS_LOCAL_SALE"])
 
     def test_identical_uploads_are_skipped(self):
         first = FakeUpload("first.png", b"same")

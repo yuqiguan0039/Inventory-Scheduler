@@ -25,6 +25,12 @@ class FakeStreamlit:
 
         return decorator
 
+    def cache_resource(self, fn=None, *args, **kwargs):
+        def decorator(function):
+            return function
+
+        return decorator(fn) if fn is not None else decorator
+
 
 def load_parser_namespace():
     source = APP_PATH.read_text()
@@ -72,6 +78,12 @@ def load_parser_namespace():
         "load_workbook": load_workbook,
     }
     exec(compile(module, str(APP_PATH), "exec"), namespace)
+    aliases, alias_error = namespace["load_product_header_aliases"](
+        namespace["DEFAULT_BRAND_ALIAS_PATH"]
+    )
+    if alias_error:
+        raise RuntimeError(alias_error)
+    namespace["PRODUCT_HEADER_ALIASES"].update(aliases)
     return namespace
 
 

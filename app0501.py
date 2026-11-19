@@ -10,8 +10,9 @@ import importlib
 import sys
 from difflib import SequenceMatcher
 from copy import copy
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.formula.translate import Translator
@@ -20,7 +21,20 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from evaluation_store import EvaluationStore
-from order_history import record_order_answer, record_order_detail
+from agent_knowledge_store import AgentKnowledgeStore
+from catalog_store import CatalogStore
+from customer_autocomplete import customer_autocomplete
+from erp_store import ErpDraftStore
+from mock_zoho_books import MockZohoBooksProvider
+from sales_order_drafts import (
+    build_sales_order_drafts,
+    validate_sales_order_draft,
+)
+from zoho_master_data import (
+    ZohoMasterDataStore,
+    customer_mock_profile,
+    customer_option_label,
+)
 import upload_processing as _upload_processing
 
 # Streamlit reruns in the same Python process. Reload this small local helper so
@@ -41,6 +55,7 @@ from upload_processing import (
 
 
 APP_VERSION = "8.8"
+AGENT_MODE = os.getenv("INVENTORY_SCHEDULER_AGENT_MODE", "").strip() == "1"
 
 
 @st.cache_resource
@@ -61,6 +76,758 @@ def get_evaluation_store():
         )
     except Exception:
         return None
+
+
+@st.cache_data(ttl="5m", max_entries=4)
+def load_zoho_master_data(project_url, _client):
+    """Load bounded, serializable Zoho reference data from Supabase."""
+    return ZohoMasterDataStore(_client).load()
+
+
+@st.cache_data(ttl="5m", max_entries=4)
+def load_warehouse_delivery_config(project_url, _client):
+    """Load editable warehouse and delivery rules from Supabase."""
+    return AgentKnowledgeStore(_client).load_warehouse_delivery_config()
+
+
+@st.cache_data(ttl="5m", max_entries=4)
+def load_catalog_master_data(project_url, _client):
+    """Load product records and aliases from Supabase."""
+    store = CatalogStore(_client)
+    return {
+        "source_records": store.load_source_records(),
+        "brand_aliases": store.load_brand_aliases(),
+        "product_codes": store.load_product_codes(),
+    }
+
+
+def _legacy_render_mock_zoho_books(df_allocations):
+    """Prepare, review, and idempotently create mock Zoho Books drafts."""
+    st.divider()
+    st.subheader("Mock Zoho Books sales orders")
+    st.caption(
+        "This simulation creates one draft sales order per warehouse. "
+        "Customer and order reference data come from Supabase. Item IDs, "
+        "prices, taxes, and locations remain mock values and are not sent "
+        "to Zoho Books."
+    )
+
+    st.session_state.setdefault("mock_zoho_created_drafts", {})
+    evaluation_store = get_evaluation_store()
+    if evaluation_store is None:
+        st.error(
+            "Supabase is not configured, so customer and order reference "
+            "data cannot be loaded.",
+            title="Master data unavailable",
+        )
+        return
+    try:
+        project_url = str(st.secrets["supabase"]["url"])
+        master_data = load_zoho_master_data(
+            project_url,
+            evaluation_store.client,
+        )
+    except Exception as exc:
+        st.error(str(exc), title="Master data could not be loaded")
+        return
+
+    customers_by_id = {
+        str(row["customer_id"]): row for row in master_data["customers"]
+    }
+    customer_ids = list(customers_by_id)
+    salespersons = [
+        str(row["salesperson_name"])
+        for row in master_data["salespersons"]
+    ]
+    delivery_methods = [
+        str(row["display_label"])
+        for row in master_data["delivery_methods"]
+    ]
+    active_price_lists = [
+        str(row["price_list_name"])
+        for row in master_data["price_lists"]
+    ]
+
+    def apply_customer_defaults():
+        customer = customers_by_id.get(
+            st.session_state.get("mock_zoho_customer_id")
+        )
+        if not customer:
+            st.session_state["mock_zoho_salesperson_name"] = None
+            st.session_state["mock_zoho_price_list_name"] = None
+            return
+        assigned_salesperson = customer.get("salesperson_name")
+        st.session_state["mock_zoho_salesperson_name"] = (
+            assigned_salesperson
+            if assigned_salesperson in salespersons
+            else None
+        )
+        st.session_state["mock_zoho_price_list_name"] = (
+            customer.get("price_list_name") or None
+        )
+
+    st.selectbox(
+        "Customer name",
+        customer_ids,
+        index=None,
+        format_func=lambda customer_id: customer_option_label(
+            customers_by_id[customer_id]
+        ),
+        placeholder="Search active customers by name, company, or Customer ID",
+        key="mock_zoho_customer_id",
+        on_change=apply_customer_defaults,
+    )
+    selected_customer = customers_by_id.get(
+        st.session_state.get("mock_zoho_customer_id")
+    )
+    if st.session_state.get("mock_zoho_salesperson_name") not in (
+        salespersons + [None]
+    ):
+        st.session_state["mock_zoho_salesperson_name"] = None
+
+    salesperson_name = st.selectbox(
+        "Sales person",
+        salespersons,
+        index=None,
+        placeholder="Select the sales person for this order",
+        key="mock_zoho_salesperson_name",
+    )
+
+    customer_price_list = (
+        str(selected_customer.get("price_list_name") or "").strip()
+        if selected_customer
+        else ""
+    )
+    price_list_options = list(active_price_lists)
+    if customer_price_list and customer_price_list not in price_list_options:
+        price_list_options.append(customer_price_list)
+    if st.session_state.get("mock_zoho_price_list_name") not in (
+        price_list_options + [None]
+    ):
+        st.session_state["mock_zoho_price_list_name"] = None
+    price_list_name = st.selectbox(
+        "Price list",
+        price_list_options,
+        index=None,
+        placeholder="Select a price list or continue without one",
+        key="mock_zoho_price_list_name",
+    )
+
+    if selected_customer:
+        assigned_salesperson = str(
+            selected_customer.get("salesperson_name") or ""
+        ).strip()
+        raw_owner = str(
+            selected_customer.get("customer_owner_name") or ""
+        ).strip()
+        details = st.container(border=True)
+        summary = details.container(horizontal=True)
+        summary.metric(
+            "Display name",
+            selected_customer.get("display_name") or "Not set",
+        )
+        summary.metric(
+            "Entity",
+            selected_customer.get("entity") or "Not set",
+        )
+        summary.metric(
+            "Price list",
+            price_list_name or customer_price_list or "Not set",
+        )
+        summary.metric(
+            "Sales",
+            salesperson_name or assigned_salesperson or raw_owner or "Not set",
+        )
+        if assigned_salesperson and salesperson_name != assigned_salesperson:
+            st.warning(
+                f"This customer is assigned to {assigned_salesperson}. "
+                f"This order currently uses {salesperson_name or 'no sales person'}.",
+                title="Sales person differs from customer assignment",
+            )
+        elif raw_owner and not assigned_salesperson:
+            st.info(
+                f"Customer Owner Name is {raw_owner}, but it has not been "
+                "confirmed against the Sales Person table. Select the sales "
+                "person for this order.",
+                title="Sales person needs confirmation",
+            )
+        if not customer_price_list:
+            st.warning(
+                "This customer has no default Price List. You may select one "
+                "or continue without it.",
+                title="Price list missing",
+            )
+        elif customer_price_list not in active_price_lists:
+            st.warning(
+                f"The customer's default Price List ({customer_price_list}) "
+                "is not in the active Price List master table. It can still "
+                "be used for this mock draft.",
+                title="Price list is not in master data",
+            )
+
+    with st.form("mock_zoho_prepare_form", clear_on_submit=False):
+        reference_number = st.text_input(
+            "Reference",
+            placeholder="Example: PO-10028",
+            key="mock_zoho_reference_number",
+        )
+        delivery_method = st.selectbox(
+            "Delivery method",
+            delivery_methods,
+            index=None,
+            placeholder="Select an active sales delivery method",
+            key="mock_zoho_delivery_method",
+        )
+        order_date = st.date_input(
+            "Sales order date",
+            value=date.today(),
+            key="mock_zoho_order_date",
+        )
+        shipment_date = st.date_input(
+            "Shipment date",
+            value=date.today(),
+            key="mock_zoho_shipment_date",
+        )
+        notes = st.text_area(
+            "Notes",
+            placeholder="Optional internal or customer-facing notes",
+            key="mock_zoho_notes",
+        )
+        prepare_drafts = st.form_submit_button(
+            "Prepare mock drafts",
+            type="primary",
+            icon=":material/preview:",
+        )
+
+    if prepare_drafts:
+        try:
+            if not selected_customer:
+                raise ValueError("Customer name is required.")
+            customer_profile = customer_mock_profile(
+                selected_customer,
+                price_list_name=price_list_name,
+            )
+            provider = MockZohoBooksProvider(
+                st.session_state["mock_zoho_created_drafts"],
+                customer=customer_profile,
+            )
+            allocation_rows = df_allocations[
+                ["Warehouse", "Order SKU", "Quantity"]
+            ].to_dict("records")
+            st.session_state["mock_zoho_prepared_drafts"] = (
+                build_sales_order_drafts(
+                    allocation_rows,
+                    provider=provider,
+                    salesperson_name=salesperson_name,
+                    customer_name=customer_profile["customer_name"],
+                    reference_number=reference_number,
+                    delivery_method=delivery_method,
+                    order_date=order_date,
+                    shipment_date=shipment_date,
+                    notes=notes,
+                )
+            )
+            st.session_state.pop("mock_zoho_creation_results", None)
+        except Exception as exc:
+            st.session_state.pop("mock_zoho_prepared_drafts", None)
+            st.error(str(exc), title="Draft preparation failed")
+
+    drafts = st.session_state.get("mock_zoho_prepared_drafts", [])
+    if not drafts:
+        st.info(
+            "Enter the customer details and prepare drafts to review the "
+            "warehouse split.",
+            title="Ready to simulate",
+        )
+        return
+
+    blocking_errors = []
+    group_id = drafts[0].order_group_id
+    st.caption(f"Order group: {group_id}")
+    for draft in drafts:
+        errors = validate_sales_order_draft(draft)
+        blocking_errors.extend(
+            f"{draft.warehouse}: {error}" for error in errors
+        )
+        with st.container(border=True):
+            st.markdown(f"#### {draft.warehouse}")
+            summary = st.container(horizontal=True)
+            summary.metric("Customer", draft.customer_name)
+            summary.metric("Sales", draft.salesperson_name)
+            summary.metric("Payment terms", draft.payment_terms_label)
+            summary.metric("Items", len(draft.line_items))
+            summary.metric("Mock total", f"${draft.total:,.2f}")
+            preview_rows = [
+                {
+                    "SKU": line.sku,
+                    "Quantity": float(line.quantity),
+                    "Mock rate": float(line.rate),
+                    "Tax %": float(line.tax_rate),
+                    "Line total": float(line.total),
+                }
+                for line in draft.line_items
+            ]
+            st.dataframe(
+                pd.DataFrame(preview_rows),
+                hide_index=True,
+                width="stretch",
+            )
+            st.caption(
+                f"Mock location: {draft.location_id} · "
+                f"Reference: {draft.reference_number} · "
+                f"Delivery: {draft.delivery_method} · "
+                f"Shipment date: {draft.shipment_date}"
+            )
+            if draft.notes:
+                st.caption(f"Notes: {draft.notes}")
+
+    if blocking_errors:
+        st.error("\n".join(blocking_errors), title="Drafts cannot be created")
+        return
+
+    if st.button(
+        f"Create {len(drafts)} mock draft sales order(s)",
+        type="primary",
+        icon=":material/note_add:",
+        key="mock_zoho_create_drafts",
+    ):
+        try:
+            creation_provider = MockZohoBooksProvider(
+                st.session_state["mock_zoho_created_drafts"]
+            )
+            creation_results = [
+                dict(creation_provider.create_sales_order_draft(draft))
+                for draft in drafts
+            ]
+            st.session_state["mock_zoho_creation_results"] = creation_results
+            evaluation_store = get_evaluation_store()
+            if evaluation_store is None:
+                st.session_state["mock_zoho_persistence_message"] = (
+                    "Supabase is not configured; mock drafts are stored only "
+                    "for this Streamlit session."
+                )
+            else:
+                try:
+                    erp_store = ErpDraftStore(evaluation_store.client)
+                    for draft, result in zip(drafts, creation_results):
+                        erp_store.save_created_draft(draft, result)
+                    st.session_state["mock_zoho_persistence_message"] = (
+                        "Mock drafts were saved to Supabase."
+                    )
+                except Exception:
+                    st.session_state["mock_zoho_persistence_message"] = (
+                        "Mock creation succeeded, but Supabase ERP tables are "
+                        "not available yet. Review and run "
+                        "supabase/erp_draft_schema.sql before enabling persistence."
+                    )
+        except Exception as exc:
+            st.error(str(exc), title="Mock creation failed")
+
+    creation_results = st.session_state.get("mock_zoho_creation_results", [])
+    if creation_results:
+        new_count = sum(not result["already_existed"] for result in creation_results)
+        repeated_count = len(creation_results) - new_count
+        message = f"Created {new_count} mock draft sales order(s)."
+        if repeated_count:
+            message += f" Reused {repeated_count} existing draft(s)."
+        st.success(message, title="Mock Zoho Books completed")
+        persistence_message = st.session_state.get(
+            "mock_zoho_persistence_message"
+        )
+        if persistence_message:
+            st.info(persistence_message, title="Persistence status")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Warehouse": result["warehouse"],
+                        "Sales order": result["salesorder_number"],
+                        "Status": result["status"],
+                        "Already existed": result["already_existed"],
+                    }
+                    for result in creation_results
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+
+
+def render_mock_zoho_order_setup():
+    """Collect and persist order header data before demand entry."""
+    st.subheader("Mock Zoho order information")
+    st.caption(
+        "Search for the customer and enter the order settings first. These values will be "
+        "used after product matching and warehouse allocation."
+    )
+
+    st.session_state.setdefault("mock_zoho_created_drafts", {})
+    evaluation_store = get_evaluation_store()
+    if evaluation_store is None:
+        st.error(
+            "Supabase is not configured, so customer and order reference "
+            "data cannot be loaded.",
+            title="Master data unavailable",
+        )
+        return
+    try:
+        project_url = str(st.secrets["supabase"]["url"])
+        master_data = load_zoho_master_data(
+            project_url,
+            evaluation_store.client,
+        )
+    except Exception as exc:
+        st.error(str(exc), title="Master data could not be loaded")
+        return
+
+    customers_by_id = {
+        str(row["customer_id"]): row for row in master_data["customers"]
+    }
+    salespersons = [
+        str(row["salesperson_name"])
+        for row in master_data["salespersons"]
+    ]
+    delivery_methods = [
+        str(row["display_label"])
+        for row in master_data["delivery_methods"]
+    ]
+    active_price_lists = [
+        str(row["price_list_name"])
+        for row in master_data["price_lists"]
+    ]
+
+    def apply_customer_defaults(customer):
+        if not customer:
+            st.session_state["mock_zoho_salesperson_name"] = None
+            st.session_state["mock_zoho_price_list_name"] = None
+            return
+        assigned_salesperson = customer.get("salesperson_name")
+        st.session_state["mock_zoho_salesperson_name"] = (
+            assigned_salesperson
+            if assigned_salesperson in salespersons
+            else None
+        )
+        st.session_state["mock_zoho_price_list_name"] = (
+            customer.get("price_list_name") or None
+        )
+
+    customer_options = [
+        {
+            "id": customer_id,
+            "display_name": customer.get("display_name") or "Not set",
+            "entity": customer.get("entity") or "Not set",
+            "owner": customer.get("customer_owner_name") or "Not set",
+            "search_text": " ".join(
+                str(customer.get(field) or "")
+                for field in ("entity", "customer_owner_name", "display_name")
+            ),
+        }
+        for customer_id, customer in customers_by_id.items()
+    ]
+    selected_customer_id = customer_autocomplete(
+        customer_options,
+        selected_id=st.session_state.get("mock_zoho_customer_id"),
+        key="mock_zoho_customer_autocomplete",
+    )
+    if (
+        selected_customer_id in customers_by_id
+        and selected_customer_id
+        != st.session_state.get("mock_zoho_customer_id")
+    ):
+        st.session_state["mock_zoho_customer_id"] = selected_customer_id
+        apply_customer_defaults(customers_by_id[selected_customer_id])
+
+    selected_customer = customers_by_id.get(
+        st.session_state.get("mock_zoho_customer_id")
+    )
+
+    if st.session_state.get("mock_zoho_salesperson_name") not in (
+        salespersons + [None]
+    ):
+        st.session_state["mock_zoho_salesperson_name"] = None
+    salesperson_name = st.selectbox(
+        "Sales person",
+        salespersons,
+        index=None,
+        placeholder="Select the sales person for this order",
+        key="mock_zoho_salesperson_name",
+    )
+
+    customer_price_list = (
+        str(selected_customer.get("price_list_name") or "").strip()
+        if selected_customer
+        else ""
+    )
+    price_list_options = list(active_price_lists)
+    if customer_price_list and customer_price_list not in price_list_options:
+        price_list_options.append(customer_price_list)
+    if st.session_state.get("mock_zoho_price_list_name") not in (
+        price_list_options + [None]
+    ):
+        st.session_state["mock_zoho_price_list_name"] = None
+    price_list_name = st.selectbox(
+        "Price list",
+        price_list_options,
+        index=None,
+        placeholder="Select a price list or continue without one",
+        key="mock_zoho_price_list_name",
+    )
+
+    if selected_customer:
+        assigned_salesperson = str(
+            selected_customer.get("salesperson_name") or ""
+        ).strip()
+        raw_owner = str(
+            selected_customer.get("customer_owner_name") or ""
+        ).strip()
+        if assigned_salesperson and salesperson_name != assigned_salesperson:
+            st.warning(
+                f"This customer is assigned to {assigned_salesperson}. "
+                f"This order currently uses {salesperson_name or 'no sales person'}.",
+                title="Sales person differs from customer assignment",
+            )
+        elif raw_owner and not assigned_salesperson:
+            st.info(
+                f"Customer Owner Name is {raw_owner}, but it has not been "
+                "confirmed against the Sales Person table. Select the sales "
+                "person for this order.",
+                title="Sales person needs confirmation",
+            )
+        if not customer_price_list:
+            st.warning(
+                "This customer has no default Price List. You may select one "
+                "or continue without it.",
+                title="Price list missing",
+            )
+        elif customer_price_list not in active_price_lists:
+            st.warning(
+                f"The customer's default Price List ({customer_price_list}) "
+                "is not in the active Price List master table. It can still "
+                "be used for this mock draft.",
+                title="Price list is not in master data",
+            )
+
+    with st.form("mock_zoho_order_setup_form", clear_on_submit=False):
+        reference_number = st.text_input(
+            "Reference",
+            placeholder="Example: PO-10028",
+            key="mock_zoho_reference_number",
+        )
+        delivery_method = st.selectbox(
+            "Delivery method",
+            delivery_methods,
+            index=None,
+            placeholder="Select an active sales delivery method",
+            key="mock_zoho_delivery_method",
+        )
+        order_date = st.date_input(
+            "Sales order date",
+            value=date.today(),
+            key="mock_zoho_order_date",
+        )
+        save_order_details = st.form_submit_button(
+            "Save order information",
+            type="primary",
+            icon=":material/save:",
+        )
+
+    if save_order_details:
+        errors = []
+        if not selected_customer:
+            errors.append("Customer name is required.")
+        if not salesperson_name:
+            errors.append("Sales person is required.")
+        if not delivery_method:
+            errors.append("Delivery method is required.")
+        if errors:
+            st.error("\n".join(errors), title="Order information is incomplete")
+        else:
+            customer_profile = customer_mock_profile(
+                selected_customer,
+                price_list_name=price_list_name,
+            )
+            st.session_state["mock_zoho_order_details"] = {
+                "customer_profile": customer_profile,
+                "salesperson_name": salesperson_name,
+                "reference_number": str(reference_number).strip(),
+                "delivery_method": delivery_method,
+                "order_date": order_date,
+                "shipment_date": order_date,
+                "notes": "",
+                "price_list_name": price_list_name,
+                "order_group_id": str(uuid4()),
+            }
+            st.session_state.pop("mock_zoho_prepared_drafts", None)
+            st.session_state.pop("mock_zoho_creation_results", None)
+            st.success(
+                "Order information saved. Continue with product demand and "
+                "warehouse preference below.",
+                title="Ready for order demand",
+            )
+
+    saved_details = st.session_state.get("mock_zoho_order_details")
+    if saved_details and not save_order_details:
+        reference_summary = (
+            f" · Reference {saved_details['reference_number']}"
+            if saved_details["reference_number"]
+            else ""
+        )
+        st.success(
+            f"Saved for {saved_details['customer_profile']['customer_name']}"
+            f"{reference_summary}",
+            title="Order information ready",
+        )
+
+
+def render_mock_zoho_books(df_allocations):
+    """Build and review warehouse drafts from the saved order header."""
+    st.divider()
+    st.subheader("Mock Zoho Books draft preview")
+    order_details = st.session_state.get("mock_zoho_order_details")
+    if not order_details:
+        st.warning(
+            "Complete and save Mock Zoho order information at the top of the "
+            "page before creating drafts.",
+            title="Order information required",
+        )
+        return
+
+    try:
+        provider = MockZohoBooksProvider(
+            st.session_state.setdefault("mock_zoho_created_drafts", {}),
+            customer=order_details["customer_profile"],
+        )
+        allocation_rows = df_allocations[
+            ["Warehouse", "Order SKU", "Quantity"]
+        ].to_dict("records")
+        drafts = build_sales_order_drafts(
+            allocation_rows,
+            provider=provider,
+            salesperson_name=order_details["salesperson_name"],
+            customer_name=order_details["customer_profile"]["customer_name"],
+            reference_number=order_details["reference_number"],
+            delivery_method=order_details["delivery_method"],
+            order_date=order_details["order_date"],
+            shipment_date=order_details["shipment_date"],
+            notes=order_details["notes"],
+            order_group_id=order_details["order_group_id"],
+        )
+        st.session_state["mock_zoho_prepared_drafts"] = drafts
+    except Exception as exc:
+        st.error(str(exc), title="Draft preparation failed")
+        return
+
+    blocking_errors = []
+    st.caption(f"Order group: {drafts[0].order_group_id}")
+    for draft in drafts:
+        errors = validate_sales_order_draft(draft)
+        blocking_errors.extend(
+            f"{draft.warehouse}: {error}" for error in errors
+        )
+        with st.container(border=True):
+            st.markdown(f"#### {draft.warehouse}")
+            summary = st.container(horizontal=True)
+            summary.metric("Customer", draft.customer_name)
+            summary.metric("Sales", draft.salesperson_name)
+            summary.metric("Payment terms", draft.payment_terms_label)
+            summary.metric("Items", len(draft.line_items))
+            summary.metric("Mock total", f"${draft.total:,.2f}")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "SKU": line.sku,
+                            "Quantity": float(line.quantity),
+                            "Mock rate": float(line.rate),
+                            "Tax %": float(line.tax_rate),
+                            "Line total": float(line.total),
+                        }
+                        for line in draft.line_items
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            draft_metadata = [
+                f"Mock location: {draft.location_id}",
+                f"Delivery: {draft.delivery_method}",
+            ]
+            if draft.reference_number:
+                draft_metadata.insert(1, f"Reference: {draft.reference_number}")
+            st.caption(" · ".join(draft_metadata))
+
+    if blocking_errors:
+        st.error("\n".join(blocking_errors), title="Drafts cannot be created")
+        return
+
+    if st.button(
+        f"Create {len(drafts)} mock draft sales order(s)",
+        type="primary",
+        icon=":material/note_add:",
+        key="mock_zoho_create_drafts_v2",
+    ):
+        try:
+            creation_provider = MockZohoBooksProvider(
+                st.session_state["mock_zoho_created_drafts"]
+            )
+            creation_results = [
+                dict(creation_provider.create_sales_order_draft(draft))
+                for draft in drafts
+            ]
+            st.session_state["mock_zoho_creation_results"] = creation_results
+            evaluation_store = get_evaluation_store()
+            if evaluation_store is None:
+                st.session_state["mock_zoho_persistence_message"] = (
+                    "Supabase is not configured; mock drafts are stored only "
+                    "for this Streamlit session."
+                )
+            else:
+                try:
+                    erp_store = ErpDraftStore(evaluation_store.client)
+                    for draft, result in zip(drafts, creation_results):
+                        erp_store.save_created_draft(draft, result)
+                    st.session_state["mock_zoho_persistence_message"] = (
+                        "Mock drafts were saved to Supabase."
+                    )
+                except Exception:
+                    st.session_state["mock_zoho_persistence_message"] = (
+                        "Mock creation succeeded, but Supabase ERP tables are "
+                        "not available yet. Review and run "
+                        "supabase/erp_draft_schema.sql before enabling persistence."
+                    )
+        except Exception as exc:
+            st.error(str(exc), title="Mock creation failed")
+
+    creation_results = st.session_state.get("mock_zoho_creation_results", [])
+    if creation_results:
+        new_count = sum(
+            not result["already_existed"] for result in creation_results
+        )
+        repeated_count = len(creation_results) - new_count
+        message = f"Created {new_count} mock draft sales order(s)."
+        if repeated_count:
+            message += f" Reused {repeated_count} existing draft(s)."
+        st.success(message, title="Mock Zoho Books completed")
+        persistence_message = st.session_state.get(
+            "mock_zoho_persistence_message"
+        )
+        if persistence_message:
+            st.info(persistence_message, title="Persistence status")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Warehouse": result["warehouse"],
+                        "Sales order": result["salesorder_number"],
+                        "Status": result["status"],
+                        "Already existed": result["already_existed"],
+                    }
+                    for result in creation_results
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
 
 
 def initialize_openai_api_key_from_terminal():
@@ -95,9 +862,23 @@ def initialize_openai_api_key_from_terminal():
 initialize_openai_api_key_from_terminal()
 
 
-st.set_page_config(page_title="Smart Inventory Allocation System V8.8", layout="wide")
+page_title = (
+    "Inventory Scheduler Agent · Mock Zoho Books"
+    if AGENT_MODE
+    else "Smart Inventory Allocation System V8.8"
+)
+st.set_page_config(page_title=page_title, layout="wide")
 
-st.title("📦 Smart Inventory Allocation System V8.8")
+st.title(
+    "Inventory Scheduler Agent · Mock Zoho Books"
+    if AGENT_MODE
+    else "📦 Smart Inventory Allocation System V8.8"
+)
+if AGENT_MODE:
+    st.caption(
+        "Agent workspace: inventory allocation plus simulated Zoho Books "
+        "draft sales orders. No data is sent to Zoho Books."
+    )
 
 # --- 1. Sidebar Configuration ---
 st.sidebar.header("⚙️ Warehouse Allocation Configuration")
@@ -204,9 +985,9 @@ ai_model = st.sidebar.text_input(
     help="Set OPENAI_MODEL to override this default."
 )
 
-DEFAULT_PRODUCT_CATALOG_PATH = (
-    Path(__file__).resolve().parent / "Product Catalog.xlsx"
-)
+# Regression tooling may use ignored local backups. The running app does not
+# read these paths; production master data comes from Supabase.
+DEFAULT_PRODUCT_CATALOG_PATH = Path(__file__).resolve().parent / "Product Catalog.xlsx"
 DEFAULT_BRAND_ALIAS_PATH = Path(__file__).resolve().parent / "brand_aliases.xlsx"
 
 
@@ -278,9 +1059,8 @@ def find_unmatched_alias_brands(product_header_aliases, catalog_df):
     return sorted(mapped_brands - catalog_brands)
 
 
-PRODUCT_HEADER_ALIASES, PRODUCT_HEADER_ALIAS_ERROR = load_product_header_aliases(
-    DEFAULT_BRAND_ALIAS_PATH
-)
+PRODUCT_HEADER_ALIASES = {}
+PRODUCT_HEADER_ALIAS_ERROR = ""
 
 PRODUCT_GROUP_ALIASES = {
     "XCUBECLASSIC": {
@@ -757,9 +1537,30 @@ def normalize_product_header_key(value, preserve_trailing_number=False):
         text,
         flags=re.IGNORECASE,
     )
+    text = re.sub(
+        r"\s*[·•]?\s*[—–-]\s*\d+(?:\.\d+)?\s*"
+        r"(?:支|PCS?|PIECES?)\s*/\s*(?:箱|CARTONS?|BOXES?)\s*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     # 5% is the regular US catalog family.  Unlike 0% and 2%, it is not
     # written in the Product Catalog Brand, so remove it only for alias lookup.
     text = re.sub(r"(?:[·•]\s*)?5\s*%", " ", text, flags=re.IGNORECASE)
+    # Product-list exports often decorate an otherwise valid family heading.
+    # These labels describe the list, not the catalog family identity.
+    text = re.sub(r"\b\d+\s+FLAVOU?RS?\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:DISPOSABLE|FLAVOU?R\s+LIST)\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bGEEK\s+BAR\b", " ", text, flags=re.IGNORECASE)
+    # HorizonTech's business alias already identifies the 100K family; keep
+    # that capacity token from preventing the maintained HORIZONTECH alias.
+    text = re.sub(
+        r"\bHORIZONTECH\s+100\s*K\b",
+        "HORIZONTECH",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = text.strip(" ,;:\t-—–")
     # Common customer wording for the X-Cube replacement pod.  Canonicalize
     # the descriptor while retaining POD so it cannot fall through to KIT.
     text = re.sub(
@@ -1084,17 +1885,9 @@ def split_sku_parts(sku):
     return match.group("prefix"), match.group("body"), match.group("flavor")
 
 
-@st.cache_data(show_spinner=False)
-def load_product_catalog(catalog_path):
-    path = Path(catalog_path)
-    if not path.exists():
-        return pd.DataFrame(), f"Product catalog not found: {path}"
-
-    try:
-        df = pd.read_excel(path, sheet_name="Item")
-    except Exception as exc:
-        return pd.DataFrame(), f"Could not read product catalog: {exc}"
-
+def build_product_catalog(source_records):
+    """Build the parser's normalized catalog from Supabase source records."""
+    df = pd.DataFrame(source_records or [])
     required_cols = ["SKU", "Brand"]
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
@@ -1144,7 +1937,27 @@ def load_product_catalog(catalog_path):
     return catalog.drop_duplicates(subset=["SKU"]).reset_index(drop=True), ""
 
 
+def load_product_catalog(catalog_path):
+    """Load an ignored local backup for offline regression tests only."""
+    path = Path(catalog_path)
+    if not path.exists():
+        return pd.DataFrame(), f"Regression catalog backup not found: {path}"
+    try:
+        frame = pd.read_excel(path, sheet_name="Item")
+    except Exception as exc:
+        return pd.DataFrame(), f"Could not read regression catalog backup: {exc}"
+    return build_product_catalog(frame.to_dict(orient="records"))
+
+
 def get_quantity_from_line(line):
+    zero_marker_match = re.match(
+        r"^(?P<text>.+?)\s+(?P<marker>X)\s*$",
+        str(line).strip(),
+        flags=re.IGNORECASE,
+    )
+    if zero_marker_match:
+        return 0.0, zero_marker_match.group("text").strip(" ,;\t-—–")
+
     prefix_qty_match = re.match(
         r"^\s*(?:[×xX]\s*)?"
         r"(?P<qty>[+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s+"
@@ -1153,7 +1966,7 @@ def get_quantity_from_line(line):
         flags=re.IGNORECASE
     )
     if prefix_qty_match:
-        prefix_text = prefix_qty_match.group("text").strip(" ,;\t-")
+        prefix_text = prefix_qty_match.group("text").strip(" ,;\t-—–")
         if prefix_text and not re.match(
             r"^(?:bars?|pcs?|pieces?|ctn|cartons?|cases?|boxes?)\b",
             prefix_text,
@@ -1167,7 +1980,7 @@ def get_quantity_from_line(line):
     qty_match = re.search(
         r"(?<![\w$])(?:[×xX]\s*)?"
         r"(?P<qty>\d+(?:,\d{3})*(?:\.\d+)?)"
-        r"(?:\s*(?:ctn|carton|case|cases|box|boxes|pcs|pc|ea)?)?\s*$",
+        r"(?:\s*(?:ctn|carton|case|cases|box|boxes|pcs|pc|ea|箱)?)?\s*$",
         str(line),
         flags=re.IGNORECASE
     )
@@ -1177,12 +1990,12 @@ def get_quantity_from_line(line):
     quantity = abs(float(qty_match.group("qty").replace(",", "")))
     text_without_qty = (
         str(line)[:qty_match.start()] + " " + str(line)[qty_match.end():]
-    ).strip(" ,;\t-")
+    ).strip(" ,;\t-—–")
     text_without_qty = re.sub(
         r"(?:×|[xX])\s*$",
         "",
         text_without_qty
-    ).strip(" ,;\t-")
+    ).strip(" ,;\t-—–")
     return quantity, text_without_qty
 
 
@@ -1654,6 +2467,10 @@ def parse_known_alias_flavor_blocks(
         entry_version = line_version
         entry_version_policy = line_version_policy
         flavor_source = stripped_version_line if entry_version and stripped_version_line else line
+        # Numbered product lists use markers such as ``1.`` or ``2)``. They
+        # are presentation only and must not turn exact catalog flavors into
+        # fuzzy matches.
+        flavor_source = re.sub(r"^\s*\d+\s*[.)]\s*", "", flavor_source)
         quantity, flavor_text = get_quantity_from_line(flavor_source)
         current_block["Entries"].append({
             "Input": line,
@@ -2766,7 +3583,13 @@ def render_order_total_validation(raw_text, demand_df, review_rows=None, parser_
         st.dataframe(detail_df[columns], use_container_width=True)
 
 
-# --- 2. Demand Input Section ---
+# --- 2. Mock Zoho order header (agent workspace only) ---
+if AGENT_MODE:
+    render_mock_zoho_order_setup()
+    st.divider()
+
+
+# --- 3. Demand Input Section ---
 st.subheader("Step 1: Input Order Demand")
 
 
@@ -2812,9 +3635,42 @@ input_method = st.radio(
 
 df_demand = pd.DataFrame(columns=["SKU", "Quantity"])
 original_sku_order = []  # 记录原始输入的 SKU 顺序
-product_catalog_df, product_catalog_error = load_product_catalog(
-    str(DEFAULT_PRODUCT_CATALOG_PATH)
+catalog_store_error = ""
+evaluation_store = get_evaluation_store()
+if evaluation_store is None:
+    catalog_master_data = {
+        "source_records": [],
+        "brand_aliases": {},
+        "product_codes": {},
+    }
+    catalog_store_error = "Supabase is not configured."
+else:
+    try:
+        catalog_master_data = load_catalog_master_data(
+            str(st.secrets["supabase"]["url"]),
+            evaluation_store.client,
+        )
+    except Exception as exc:
+        catalog_master_data = {
+            "source_records": [],
+            "brand_aliases": {},
+            "product_codes": {},
+        }
+        catalog_store_error = str(exc)
+
+PRODUCT_HEADER_ALIASES.clear()
+PRODUCT_HEADER_ALIASES.update(catalog_master_data["brand_aliases"])
+product_catalog_df, product_catalog_error = build_product_catalog(
+    catalog_master_data["source_records"]
 )
+if catalog_store_error:
+    product_catalog_error = (
+        "Could not load Product Catalog from Supabase: " + catalog_store_error
+    )
+if not PRODUCT_HEADER_ALIASES and not catalog_store_error:
+    PRODUCT_HEADER_ALIAS_ERROR = "Supabase contains no active brand aliases."
+else:
+    PRODUCT_HEADER_ALIAS_ERROR = catalog_store_error
 unmatched_alias_brands = find_unmatched_alias_brands(
     PRODUCT_HEADER_ALIASES,
     product_catalog_df,
@@ -2824,26 +3680,28 @@ if input_method == "Paste Text":
     st.caption(
         "Paste SKU demand, or paste brand / flavor / quantity lines."
     )
+    catalog_status = st.sidebar.expander("Catalog status", expanded=False)
     if product_catalog_error:
         st.warning(product_catalog_error)
     else:
-        st.caption(
+        catalog_status.caption(
             f"Product Catalog loaded: {len(product_catalog_df)} SKU rows. "
-            "Brand/flavor input will be matched locally before AI is needed."
+            "Source: Supabase. Brand/flavor input will be matched locally "
+            "before AI is needed."
         )
     if PRODUCT_HEADER_ALIAS_ERROR:
         st.warning(PRODUCT_HEADER_ALIAS_ERROR)
     else:
-        st.caption(
+        catalog_status.caption(
             f"Brand aliases loaded: {len(PRODUCT_HEADER_ALIASES)} normalized aliases "
-            f"from {DEFAULT_BRAND_ALIAS_PATH.name}."
+            "from Supabase."
         )
         if unmatched_alias_brands:
             with st.expander(
                 f"Brand alias mapping needs review ({len(unmatched_alias_brands)} Brand values)"
             ):
                 st.warning(
-                    "These Brand values do not exactly match Product Catalog.xlsx "
+                    "These Brand values do not exactly match the Supabase Product Catalog "
                     "and will not produce catalog matches:"
                 )
                 st.code("\n".join(unmatched_alias_brands))
@@ -3033,18 +3891,6 @@ if input_method == "Paste Text":
         st.session_state["paste_evaluation_error"] = ""
         st.session_state["paste_evaluation_machine_saved"] = False
         if raw_text_input.strip():
-            try:
-                history_record, history_path = record_order_detail(
-                    raw_text_input,
-                    use_ai=bool(use_ai_input),
-                )
-                st.session_state["paste_history_record_id"] = history_record[
-                    "record_id"
-                ]
-                st.session_state["paste_history_path"] = str(history_path)
-            except Exception as exc:
-                st.session_state["paste_history_error"] = str(exc)
-
             evaluation_store = get_evaluation_store()
             if evaluation_store is not None:
                 try:
@@ -3056,16 +3902,21 @@ if input_method == "Paste Text":
                         parser_version=APP_VERSION,
                         input_metadata={
                             "source": "streamlit_paste_text",
-                            "local_record_id": st.session_state.get(
-                                "paste_history_record_id", ""
-                            ),
                         },
                     )
                     st.session_state["paste_evaluation_case_id"] = (
                         evaluation_case_id
                     )
+                    st.session_state["paste_history_record_id"] = (
+                        evaluation_case_id
+                    )
                 except Exception as exc:
                     st.session_state["paste_evaluation_error"] = str(exc)
+                    st.session_state["paste_history_error"] = str(exc)
+            else:
+                st.session_state["paste_history_error"] = (
+                    "Supabase is unavailable, so the order was not recorded."
+                )
 
     raw_text = st.session_state.get("submitted_paste_text", "")
     use_ai_extraction = st.session_state.get("submitted_use_ai", False)
@@ -3528,32 +4379,26 @@ if input_method == "Paste Text":
                 key="save_paste_correct_answer",
             ):
                 try:
-                    answer_record, answer_path = record_order_answer(
-                        history_record_id,
-                        df_demand.to_dict("records"),
-                    )
-                    st.session_state["paste_answer_record_id"] = answer_record[
-                        "answer_id"
-                    ]
-                    st.session_state["paste_answer_path"] = str(answer_path)
-                    st.success(
-                        "Correct answer saved and linked to this order sample. "
-                        f"Answer ID: {answer_record['answer_id'][:12]}"
-                    )
-
                     evaluation_case_id = st.session_state.get(
                         "paste_evaluation_case_id", ""
                     )
                     evaluation_store = get_evaluation_store()
-                    if evaluation_case_id and evaluation_store is not None:
-                        confirmed_count = evaluation_store.confirm_case(
-                            evaluation_case_id,
-                            df_demand.to_dict("records"),
+                    if not evaluation_case_id or evaluation_store is None:
+                        raise ValueError(
+                            "Supabase case is unavailable; the confirmed result "
+                            "was not saved."
                         )
-                        st.success(
-                            f"Evaluation dataset updated with {confirmed_count} "
-                            "confirmed item(s)."
-                        )
+                    confirmed_count = evaluation_store.confirm_case(
+                        evaluation_case_id,
+                        df_demand.to_dict("records"),
+                    )
+                    st.session_state["paste_answer_record_id"] = (
+                        evaluation_case_id
+                    )
+                    st.success(
+                        f"Correct answer saved to Supabase with {confirmed_count} "
+                        "confirmed item(s)."
+                    )
                 except Exception as exc:
                     st.error(f"Correct answer could not be saved: {exc}")
 
@@ -4107,17 +4952,10 @@ def build_order_template(
     return output.getvalue()
 
 
-def build_order_csv(
-    guide_df,
-    template_path=DEFAULT_TEMPLATE_PATH,
-):
-    """Build a formula-free CSV matching the order template's SUMMARY columns."""
+def build_order_csv(guide_df, product_codes, order_details=None):
+    """Build the Zoho import CSV without reading a business-data workbook."""
     if guide_df is None or guide_df.empty:
         raise ValueError("No allocation result is available for CSV export.")
-
-    template_path = Path(template_path)
-    if not template_path.exists():
-        raise FileNotFoundError(f"Order template was not found: {template_path}")
 
     export_df = guide_df[["Warehouse", "Order SKU", "Quantity"]].copy()
     export_df["Warehouse"] = export_df["Warehouse"].astype(str).str.strip()
@@ -4133,32 +4971,32 @@ def build_order_csv(
     if export_df.empty:
         raise ValueError("No positive allocation rows are available for CSV export.")
 
-    workbook = load_workbook(template_path, read_only=True, data_only=False)
-    try:
-        if "SUMMARY" not in workbook.sheetnames:
-            raise ValueError("The order template does not contain a SUMMARY sheet.")
-        if "Product Code" not in workbook.sheetnames:
-            raise ValueError("The order template does not contain a Product Code sheet.")
-
-        summary_ws = workbook["SUMMARY"]
-        headers = [summary_ws.cell(1, column).value for column in range(1, 14)]
-        defaults = [summary_ws.cell(2, column).value for column in range(1, 14)]
-
-        product_code_ws = workbook["Product Code"]
-        product_codes = {}
-        for row in product_code_ws.iter_rows(min_row=2, min_col=1, max_col=4, values_only=True):
-            sku = str(row[0] or "").strip()
-            product_code = str(row[3] or "").strip()
-            if sku and sku not in product_codes:
-                product_codes[sku] = product_code
-    finally:
-        workbook.close()
+    headers = [
+        "Order Date",
+        "SalesOrder Number",
+        "Status",
+        "Customer Name",
+        "Delivery Method",
+        "Warehouse Name",
+        "Sales person",
+        "Price List",
+        "Item Price",
+        "Item Name",
+        "Product Code",
+        "SKU",
+        "Quantity",
+    ]
+    normalized_product_codes = {
+        str(sku).strip().upper(): str(code).strip()
+        for sku, code in (product_codes or {}).items()
+        if str(sku).strip() and str(code).strip()
+    }
 
     missing_product_codes = sorted(
         {
             sku
             for sku in export_df["Order SKU"]
-            if not product_codes.get(sku, "")
+            if not normalized_product_codes.get(str(sku).strip().upper(), "")
         }
     )
     if missing_product_codes:
@@ -4169,16 +5007,14 @@ def build_order_csv(
             f"{preview}{extra}"
         )
 
-    base_sales_order = defaults[1]
-    warehouse_order_numbers = {}
-    for warehouse in export_df["Warehouse"]:
-        if warehouse not in warehouse_order_numbers:
-            warehouse_order_numbers[warehouse] = increment_sales_order_number(
-                base_sales_order,
-                len(warehouse_order_numbers),
-            )
-
-    order_date = datetime.now().strftime("%m/%d/%Y")
+    details = order_details or {}
+    customer_profile = details.get("customer_profile") or {}
+    order_date_value = details.get("order_date")
+    order_date = (
+        order_date_value.strftime("%m/%d/%Y")
+        if hasattr(order_date_value, "strftime")
+        else datetime.now().strftime("%m/%d/%Y")
+    )
     rows = []
     for _, record in export_df.iterrows():
         warehouse = record["Warehouse"]
@@ -4186,16 +5022,16 @@ def build_order_csv(
         quantity = float(record["Quantity"])
         rows.append({
             headers[0]: order_date,
-            headers[1]: warehouse_order_numbers[warehouse],
-            headers[2]: defaults[2],
-            headers[3]: defaults[3],
-            headers[4]: defaults[4],
+            headers[1]: "",
+            headers[2]: "draft",
+            headers[3]: str(customer_profile.get("customer_name") or ""),
+            headers[4]: str(details.get("delivery_method") or ""),
             headers[5]: warehouse,
-            headers[6]: defaults[6],
-            headers[7]: defaults[7],
-            headers[8]: defaults[8],
-            headers[9]: defaults[9],
-            headers[10]: product_codes[sku],
+            headers[6]: str(details.get("salesperson_name") or ""),
+            headers[7]: str(details.get("price_list_name") or ""),
+            headers[8]: "",
+            headers[9]: "",
+            headers[10]: normalized_product_codes[str(sku).strip().upper()],
             headers[11]: sku,
             headers[12]: int(quantity) if quantity.is_integer() else quantity,
         })
@@ -4301,10 +5137,60 @@ if inv_files and not df_demand.empty:
         col_sku = st.selectbox("SKU Column:", shared_columns, index=shared_columns.index(default_sku_col))
         col_qty = st.selectbox("Inventory Quantity Column:", shared_columns, index=shared_columns.index(default_qty_col))
 
+        uploaded_warehouse_names = sorted(
+            {
+                str(name).strip()
+                for name in df_inv[col_wh].dropna()
+                if str(name).strip()
+            }
+        )
+        local_warehouse_options = [
+            name
+            for name in uploaded_warehouse_names
+            if "_LOCAL_" in name.upper()
+            and name.upper().endswith(("_SALE", "_STORAGE"))
+        ]
+        selected_local_warehouses = st.multiselect(
+            "Explicit local warehouses",
+            local_warehouse_options,
+            default=[],
+            help=(
+                "Local inventory is ignored unless a sales user explicitly "
+                "selects the exact local warehouse here. Pickup, Central, "
+                "Runner Pool, Refurbish, and other warehouse types remain ignored."
+            ),
+        )
+        allocation_delivery_method = None
+        if AGENT_MODE:
+            allocation_delivery_method = (
+                st.session_state.get("mock_zoho_order_details", {}).get(
+                    "delivery_method"
+                )
+            )
+        evaluation_store = get_evaluation_store()
+        if evaluation_store is None:
+            st.error(
+                "Supabase is not configured, so warehouse business rules "
+                "cannot be loaded.",
+                title="Warehouse rules unavailable",
+            )
+            st.stop()
+        try:
+            warehouse_policy = load_warehouse_delivery_config(
+                str(st.secrets["supabase"]["url"]),
+                evaluation_store.client,
+            )
+        except Exception as exc:
+            st.error(str(exc), title="Warehouse rules unavailable")
+            st.stop()
+
         df_inv, ignored_warehouse_names = filter_inventory_warehouses(
             df_inv,
             col_wh,
             include_storage=include_storage_warehouses,
+            selected_local_warehouses=selected_local_warehouses,
+            delivery_method=allocation_delivery_method,
+            warehouse_policy=warehouse_policy,
         )
         included_warehouse_names = sorted(
             df_inv[col_wh].astype(str).str.strip().unique()
@@ -4480,6 +5366,9 @@ if inv_files and not df_demand.empty:
                 df_inv["Warehouse Name"].unique(),
                 wh_list,
                 include_storage=include_storage_warehouses,
+                selected_local_warehouses=selected_local_warehouses,
+                delivery_method=allocation_delivery_method,
+                warehouse_policy=warehouse_policy,
             )
 
             for demand_key in list(rem.keys()):
@@ -4875,7 +5764,13 @@ if inv_files and not df_demand.empty:
 
         # Export fully resolved values so no Excel formula refresh is required.
         if not df_guide_selected.empty:
-            order_file = build_order_csv(df_guide_selected)
+            if AGENT_MODE:
+                render_mock_zoho_books(df_guide_selected)
+            order_file = build_order_csv(
+                df_guide_selected,
+                catalog_master_data.get("product_codes", {}),
+                st.session_state.get("mock_zoho_order_details"),
+            )
             export_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             st.download_button(
                 label=f"Download Plan {selected_plan_code} order CSV",

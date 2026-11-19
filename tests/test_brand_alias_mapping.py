@@ -73,6 +73,51 @@ class BrandAliasMappingTests(unittest.TestCase):
         self.assertEqual(typo_row["Parsed Brand"], "GEEK BAR PULSE 2_25000")
         self.assertEqual(typo_row["Suggested SKU"], "C-GBP225-TPC")
 
+    def test_pulse_x2_product_list_format_handles_numbering_and_zero_markers(self):
+        parse = self.namespace["parse_demand_with_local_fallback"]
+        raw_text = """Pulse X2 Disposable 5% – 30 flavors &#x20;
+1. Banana Taffy Freeze X &#x20;
+2. Blackberry Blueberry 3 &#x20;
+3. Blue Rancher 3
+4. Sour Straws"""
+
+        rows, _, review_rows = parse(raw_text, self.catalog_df)
+
+        self.assertEqual(
+            rows,
+            [
+                {"SKU": "C-GBPX250-BB", "Quantity": 3.0},
+                {"SKU": "C-GBPX250-BR", "Quantity": 3.0},
+            ],
+        )
+        zero_rows = {
+            row["Matched Flavor"]: row
+            for row in review_rows
+            if row.get("Quantity") == 0
+        }
+        self.assertIn("Banana Taffy Freeze", zero_rows)
+        self.assertIn("Sour Straws", zero_rows)
+        self.assertTrue(all(row["Need Review"] for row in zero_rows.values()))
+
+    def test_horizontech_chinese_carton_format_is_exact(self):
+        parse = self.namespace["parse_demand_with_local_fallback"]
+        raw_text = """HorizonTech 100K — 100支/箱
+Banana Slush — 2箱
+Peach Ice — 1箱
+Sour Gush — 1箱"""
+
+        rows, _, review_rows = parse(raw_text, self.catalog_df)
+
+        self.assertEqual(
+            rows,
+            [
+                {"SKU": "C-HT10-BS", "Quantity": 2.0},
+                {"SKU": "C-HT10-PI", "Quantity": 1.0},
+                {"SKU": "C-HT10-SG", "Quantity": 1.0},
+            ],
+        )
+        self.assertFalse(any(row.get("Need Review") for row in review_rows))
+
     def test_chinese_global_default_fills_only_missing_quantities(self):
         parse = self.namespace["parse_demand_with_local_fallback"]
         rows, _, review_rows = parse(

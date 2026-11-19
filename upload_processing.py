@@ -4,10 +4,11 @@ from pathlib import Path
 
 import pandas as pd
 
+from warehouse_delivery_rules import required_warehouse_suffix
+
 
 MAX_BATCH_UPLOADS = 10
 SOURCE_FILE_COLUMN = "_Source File"
-
 INVENTORY_COLUMN_ALIASES = {
     "Warehouse Name": ("Warehouse Name", "Warehouse", "Warehouse Code"),
     "SKU": ("SKU", "Item SKU", "Product SKU", "Item Number"),
@@ -63,26 +64,74 @@ def _standardize_inventory_columns(frame):
 def warehouse_region(warehouse_name):
     """Return the region portion of a standard SALE/STORAGE warehouse name."""
     normalized = str(warehouse_name or "").strip().upper()
-    for suffix in ("_SALE", "_STORAGE"):
+    for suffix in ("_PICK_UP", "_SALE", "_STORAGE"):
         if normalized.endswith(suffix):
             return normalized[: -len(suffix)]
     return ""
 
 
-def is_eligible_warehouse(warehouse_name, include_storage=False):
-    """Allow standard SALE warehouses and optional STORAGE, excluding LOCAL."""
+def is_eligible_warehouse(
+    warehouse_name,
+    include_storage=False,
+    selected_local_warehouses=None,
+    delivery_method=None,
+    warehouse_policy=None,
+):
+    """Allow standard warehouses plus only explicitly selected LOCAL ones."""
     normalized = str(warehouse_name or "").strip().upper()
-    if "_LOCAL_" in normalized:
+    policy = warehouse_policy or {}
+    compact_name = "".join(character for character in normalized if character.isalnum())
+    ignored_markers = {
+        "".join(character for character in str(marker).upper() if character.isalnum())
+        for marker in policy.get("ignored_markers", [])
+    }
+    if any(marker and marker in compact_name for marker in ignored_markers):
         return False
-    if normalized.endswith("_SALE"):
+    selected_local_names = {
+        str(name or "").strip().upper()
+        for name in (selected_local_warehouses or [])
+    }
+    local_regions = {
+        str(region).strip().upper() for region in policy.get("local_regions", [])
+    }
+    if "_LOCAL_" in normalized or normalized.split("_", 1)[0] in local_regions:
+        configured_local_names = {
+            str(value).strip().upper()
+            for value in (policy.get("local_warehouse_names") or {}).values()
+        }
+        return (
+            normalized in configured_local_names
+            and normalized in selected_local_names
+        )
+    region = warehouse_region(normalized)
+    standard_regions = {
+        str(value).strip().upper() for value in policy.get("standard_regions", [])
+    }
+    if region not in standard_regions:
+        return False
+    suffixes = policy.get("warehouse_suffixes") or {}
+    pickup_suffix = str(suffixes.get("pickup") or "").strip().upper()
+    sale_suffix = str(suffixes.get("sale") or "").strip().upper()
+    storage_suffix = str(suffixes.get("storage") or "").strip().upper()
+    required_suffix = required_warehouse_suffix(delivery_method, policy)
+    if required_suffix == pickup_suffix:
+        return bool(pickup_suffix and normalized.endswith(pickup_suffix))
+    if required_suffix == sale_suffix:
+        if sale_suffix and normalized.endswith(sale_suffix):
+            return True
+        return bool(include_storage and storage_suffix and normalized.endswith(storage_suffix))
+    if sale_suffix and normalized.endswith(sale_suffix):
         return True
-    return bool(include_storage and normalized.endswith("_STORAGE"))
+    return bool(include_storage and storage_suffix and normalized.endswith(storage_suffix))
 
 
 def filter_inventory_warehouses(
     inventory_frame,
     warehouse_column,
     include_storage=False,
+    selected_local_warehouses=None,
+    delivery_method=None,
+    warehouse_policy=None,
 ):
     """Return eligible inventory rows plus the ignored warehouse names."""
     if warehouse_column not in inventory_frame.columns:
@@ -90,7 +139,13 @@ def filter_inventory_warehouses(
 
     warehouse_names = inventory_frame[warehouse_column].astype(str).str.strip()
     eligible_mask = warehouse_names.apply(
-        lambda name: is_eligible_warehouse(name, include_storage)
+        lambda name: is_eligible_warehouse(
+            name,
+            include_storage,
+            selected_local_warehouses,
+            delivery_method,
+            warehouse_policy,
+        )
     )
     ignored = sorted(
         name for name in warehouse_names[~eligible_mask].dropna().unique()
@@ -103,6 +158,9 @@ def build_warehouse_sequence(
     warehouse_names,
     region_priority,
     include_storage=False,
+    selected_local_warehouses=None,
+    delivery_method=None,
+    warehouse_policy=None,
 ):
     """Order each region as SALE then optional STORAGE before the next region."""
     names = [] if warehouse_names is None else warehouse_names
@@ -110,20 +168,37 @@ def build_warehouse_sequence(
     normalized_names = {
         str(name).strip().upper(): str(name).strip()
         for name in names
-        if is_eligible_warehouse(name, include_storage)
+        if is_eligible_warehouse(
+            name,
+            include_storage,
+            selected_local_warehouses,
+            delivery_method,
+            warehouse_policy,
+        )
     }
     sequence = []
     for region in priorities:
         region_name = str(region or "").strip().upper()
         if not region_name:
             continue
-        candidates = [f"{region_name}_SALE"]
-        if include_storage:
-            candidates.append(f"{region_name}_STORAGE")
+        policy = warehouse_policy or {}
+        suffixes = policy.get("warehouse_suffixes") or {}
+        pickup_suffix = str(suffixes.get("pickup") or "").strip().upper()
+        sale_suffix = str(suffixes.get("sale") or "").strip().upper()
+        storage_suffix = str(suffixes.get("storage") or "").strip().upper()
+        required_suffix = required_warehouse_suffix(delivery_method, policy)
+        effective_suffix = required_suffix or sale_suffix
+        candidates = [f"{region_name}{effective_suffix}"] if effective_suffix else []
+        if include_storage and required_suffix != pickup_suffix and storage_suffix:
+            candidates.append(f"{region_name}{storage_suffix}")
         for candidate in candidates:
             actual_name = normalized_names.get(candidate)
             if actual_name and actual_name not in sequence:
                 sequence.append(actual_name)
+    for local_name in selected_local_warehouses or []:
+        actual_name = normalized_names.get(str(local_name).strip().upper())
+        if actual_name and actual_name not in sequence:
+            sequence.append(actual_name)
     return sequence
 
 

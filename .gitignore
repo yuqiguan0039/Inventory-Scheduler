@@ -4,3 +4,9 @@ __pycache__/
 .venv/
 .streamlit/secrets.toml
 data/order_history.jsonl
+data/order_answers.jsonl
+Product Catalog.xlsx
+brand_aliases.xlsx
+SO_Template_for_use.xlsx
+mock_zoho_form_first.png
+supabase/*_success.png
