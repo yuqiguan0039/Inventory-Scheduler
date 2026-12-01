@@ -35,6 +35,7 @@ class OrderCsvExportTests(unittest.TestCase):
                 "delivery_method": "8) Any Truck Delivery By BOL",
                 "salesperson_name": "Test Sales",
                 "price_list_name": "Test Price",
+                "entity": "vd",
             },
         )
         self.assertTrue(payload.startswith(b"\xef\xbb\xbf"))
@@ -49,9 +50,12 @@ class OrderCsvExportTests(unittest.TestCase):
         self.assertEqual(result.loc[0, "Product Code"], "GKPULX25KZ")
         self.assertEqual(result.loc[0, "Quantity"], "1.0")
         self.assertEqual(result.loc[1, "Quantity"], "0.5")
-        self.assertEqual(result.loc[0, "SalesOrder Number"], "")
+        self.assertEqual(result.loc[0, "SalesOrder Number"], "SO-VD-00002")
+        self.assertEqual(result.loc[1, "SalesOrder Number"], "SO-VD-00001")
         self.assertEqual(result.loc[0, "Customer Name"], "Test Customer")
-        self.assertEqual(result.loc[0, "Item Price"], "")
+        self.assertTrue(result["Price List"].eq("Test Price").all())
+        self.assertTrue(result["Item Price"].eq("99999").all())
+        self.assertTrue(result["Item Name"].eq("-").all())
 
     def test_missing_product_code_blocks_incomplete_csv(self):
         guide = pd.DataFrame([

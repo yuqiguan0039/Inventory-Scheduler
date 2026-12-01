@@ -75,6 +75,7 @@ class AgentKnowledgeStore:
             if not region:
                 continue
             value["region"] = region
+            value["aliases"] = list(rule.get("aliases") or [])
             locations[region] = value
         if not locations:
             raise ValueError("No active warehouse locations were found in Supabase.")

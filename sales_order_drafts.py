@@ -61,6 +61,7 @@ class SalesOrderDraft:
     shipping_address: Mapping[str, Any] = field(default_factory=dict)
     line_items: list[SalesOrderLine] = field(default_factory=list)
     provider: str = "mock_zoho_books"
+    shipping_charge: Decimal = Decimal("0")
 
     @property
     def subtotal(self) -> Decimal:
@@ -72,7 +73,7 @@ class SalesOrderDraft:
 
     @property
     def total(self) -> Decimal:
-        return money(self.subtotal + self.tax_total)
+        return money(self.subtotal + self.tax_total + self.shipping_charge)
 
     @property
     def idempotency_key(self) -> str:
@@ -84,6 +85,7 @@ class SalesOrderDraft:
             "order_date": self.order_date,
             "delivery_method": self.delivery_method.strip().upper(),
             "warehouse": self.warehouse.strip().upper(),
+            **({"shipping_charge": str(self.shipping_charge)} if self.shipping_charge else {}),
             "items": sorted(
                 (line.sku.strip().upper(), str(line.quantity))
                 for line in self.line_items
@@ -94,6 +96,7 @@ class SalesOrderDraft:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        payload["shipping_charge"] = str(self.shipping_charge)
         for item in payload["line_items"]:
             for key in ("quantity", "rate", "tax_rate"):
                 item[key] = str(item[key])
@@ -165,6 +168,7 @@ def build_sales_order_drafts(
     shipment_date: date | str | None = None,
     notes: str = "",
     order_group_id: str | None = None,
+    shipping_charge: Any = 0,
 ) -> list[SalesOrderDraft]:
     """Create one provider-neutral draft per warehouse."""
     customer_name = str(customer_name or "").strip()
@@ -200,7 +204,9 @@ def build_sales_order_drafts(
         by_order.setdefault((row["warehouse"], row_delivery_method), []).append(row)
 
     drafts = []
-    for (warehouse, draft_delivery_method), warehouse_rows in by_order.items():
+    shipping_cents = int(money(shipping_charge) * 100)
+    base_cents, remainder = divmod(shipping_cents, len(by_order))
+    for index, ((warehouse, draft_delivery_method), warehouse_rows) in enumerate(sorted(by_order.items())):
         location = provider.resolve_location(warehouse)
         lines = []
         for row in warehouse_rows:
@@ -234,6 +240,7 @@ def build_sales_order_drafts(
                 payment_terms_label=str(customer.get("payment_terms_label", "Net 30")),
                 shipping_address=dict(customer.get("shipping_address") or {}),
                 line_items=lines,
+                shipping_charge=Decimal(base_cents + (index < remainder)) / 100,
             )
         )
     return drafts
