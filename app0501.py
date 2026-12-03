@@ -881,14 +881,14 @@ initialize_openai_api_key_from_terminal()
 
 
 page_title = (
-    "Inventory Scheduler Agent · Mock Zoho Books"
+    "Presales Operation Agent"
     if AGENT_MODE
     else "Smart Inventory Allocation System V8.8"
 )
 st.set_page_config(page_title=page_title, layout="wide")
 
 st.title(
-    "Inventory Scheduler Agent · Mock Zoho Books"
+    "Presales Operation Agent"
     if AGENT_MODE
     else "📦 Smart Inventory Allocation System V8.8"
 )
