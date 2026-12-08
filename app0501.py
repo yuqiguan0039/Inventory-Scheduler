@@ -943,6 +943,12 @@ else:
         "warehouse allocation are not required."
     )
 
+if not allocation_plan.startswith("Plan C"):
+    st.sidebar.caption(
+        "For each SKU, ship as much as possible, then use the fewest warehouses, "
+        "prefer whole cases, and use warehouse priority to break ties."
+    )
+
 enable_variant_match = st.sidebar.checkbox(
     "Allow alternative versions when preferred stock is short",
     value=True,
@@ -952,7 +958,14 @@ enable_variant_match = st.sidebar.checkbox(
         "the order always excludes versions that were not requested."
     ),
 )
-variant_prefixes = ["YN", "MG"]
+enable_ryn_match = st.sidebar.toggle(
+    "Allow RYN as an alternative version",
+    value=False,
+    help=(
+        "Allow RYN stock for compatible requests independently of the other "
+        "version toggle. Explicit RYN and Only requests keep their version restrictions."
+    ),
+)
 
 include_storage_warehouses = st.sidebar.toggle(
     "Include storage warehouses",
@@ -980,7 +993,7 @@ allow_subhalf_case = st.sidebar.toggle(
 st.sidebar.divider()
 st.sidebar.subheader("📦 Shortage Report Settings")
 check_b_inventory = st.sidebar.checkbox(
-    "🔍 Check B- Box inventory for short C- SKUs (Regular/YN/MG)",
+    "🔍 Check B- Box inventory for short C- SKUs",
     value=False,
     help=(
         "Reference only; it does not automatically fill the order. The report "
@@ -1188,6 +1201,44 @@ def prioritize_fulfillment_warehouses(
         option["Warehouse"] for option in options
         if option["Warehouse"] != selected
     ]
+
+
+def select_sku_warehouses(required_quantity, warehouse_options, allow_subhalf=False):
+    """Choose the fewest warehouses that can ship the maximum usable quantity."""
+    from itertools import combinations
+
+    options = [option for option in warehouse_options if option["Available"] > 1e-9]
+    required = allocatable_quantity(required_quantity, allow_subhalf)
+    target = min(required, sum(option["Available"] for option in options))
+    if target <= 1e-9:
+        return []
+
+    # Even the largest warehouses cannot cover the target with fewer stops.
+    total = 0.0
+    for count, available in enumerate(
+        sorted((option["Available"] for option in options), reverse=True),
+        start=1,
+    ):
+        total += available
+        if total + 1e-9 >= target:
+            break
+
+    whole_target = floor_to_shipment_increment(target, 1)
+    best = ()
+    best_whole = -1
+    # Options are already in warehouse priority order. The first equally
+    # good combination wins.
+    for group in combinations(options, count):
+        if sum(option["Available"] for option in group) + 1e-9 < target:
+            continue
+        whole = min(whole_target, sum(option["Whole Cases"] for option in group))
+        if whole > best_whole:
+            best, best_whole = group, whole
+        if best_whole == whole_target:
+            break
+
+    return [option["Warehouse"] for option in best]
+
 
 
 def choose_variant_shipments(required_quantity, sku_options, allow_subhalf=False):
@@ -1612,7 +1663,7 @@ def normalize_product_header_key(value, preserve_trailing_number=False):
 
 
 def detect_version_request(value):
-    """Interpret Regular/YN/MG preference wording without changing the SKU."""
+    """Interpret version preference wording without changing the SKU."""
     text = normalize_word_text(value)
     has_yn = bool(re.search(r"\bYN\b", text))
     has_0mg = bool(re.search(r"\b0\s*MG\b", text))
@@ -1628,6 +1679,8 @@ def detect_version_request(value):
         return "YN 0MG", "Only" if strict else "Preferred"
     if has_0mg:
         return "0MG", "Only" if strict else "Preferred"
+    if re.search(r"\bRYN\b", text):
+        return "RYN", "Only" if strict else "Preferred"
     if has_yn and has_mg:
         return "YN/MG", "Only" if strict else "Preferred"
     if has_yn:
@@ -1643,7 +1696,7 @@ def strip_version_request_words(value):
     text = re.sub(
         r"(?:本单|整单|全部|所有)?\s*(?:只要|只看|只用|只查|优先)?\s*"
         r"(?:YN\s*[/&+]\s*0\s*MG|YN\s+0\s*MG|0\s*MG|"
-        r"YN\s*[/&+]\s*MG|MG\s*[/&+]\s*YN|YN|MG)\s*"
+        r"YN\s*[/&+]\s*MG|MG\s*[/&+]\s*YN|\bRYN\b|YN|MG)\s*"
         r"(?:版本|版|库存|优先|ONLY)?",
         " ",
         text,
@@ -1656,6 +1709,8 @@ def strip_version_request_words(value):
 def version_from_sku(sku):
     sku_text = str(sku or "").strip().upper()
     body = sku_text[2:] if sku_text.startswith(("C-", "B-")) else sku_text
+    if body.startswith("RYN"):
+        return "RYN"
     if body.startswith("YN0MG"):
         return "YN 0MG"
     if body.startswith("0MG"):
@@ -1667,7 +1722,9 @@ def version_from_sku(sku):
     return "Regular"
 
 
-def version_priority_order(requested_version, policy="Preferred", allow_alternatives=True):
+def version_priority_order(
+    requested_version, policy="Preferred", allow_alternatives=True, allow_ryn=False
+):
     """Return inventory version codes in the permitted allocation order."""
     requested = str(requested_version or "Regular").strip().upper()
     strict = str(policy or "Preferred").strip().lower() == "only"
@@ -1677,17 +1734,21 @@ def version_priority_order(requested_version, policy="Preferred", allow_alternat
         return [4] if strict or not allow_alternatives else [4, 3]
     if requested == "0MG":
         return [3] if strict or not allow_alternatives else [3, 4]
+    if requested == "RYN":
+        return [5]
+    ryn_fallback = [5] if allow_ryn and not strict else []
     if requested in {"YN/MG", "MG/YN"}:
-        return [1, 2]
+        return [1, 2] + ryn_fallback
     primary = {"REGULAR": 0, "YN": 1, "MG": 2}.get(requested, 0)
-    if strict or not allow_alternatives:
+    if strict:
         return [primary]
     fallback = {
         0: [1, 2],
         1: [0, 2],
         2: [0, 1],
     }
-    return [primary] + fallback[primary]
+    versions = [primary] + (fallback[primary] if allow_alternatives else [])
+    return versions + ryn_fallback
 
 
 def enrich_demand_version_preferences(extracted_rows, review_rows, raw_text):
@@ -2217,7 +2278,7 @@ def choose_catalog_match(catalog_df, brand_text, flavor_text, full_text):
 
         requested_words = set(normalize_word_text(full_text).split())
         sku_body = str(row.get("Sku Body", "")).upper()
-        for variant_prefix in ["YN", "MG"]:
+        for variant_prefix in ["YN", "MG", "RYN"]:
             if sku_body.startswith(variant_prefix) and variant_prefix not in requested_words:
                 score -= 0.03
 
@@ -3237,7 +3298,7 @@ def build_catalog_candidates_for_review(review_row, catalog_df, max_candidates=8
         if any(
             sku_body.startswith(variant_prefix)
             and variant_prefix not in requested_words
-            for variant_prefix in ["YN", "MG"]
+            for variant_prefix in ["YN", "MG", "RYN"]
         ):
             score -= 0.05
         scored.append((score, row))
@@ -4533,7 +4594,7 @@ if input_method == "Paste Text":
                 column_config={
                     "Requested Version": st.column_config.SelectboxColumn(
                         "Requested Version",
-                        options=["Regular", "YN", "MG", "YN/MG", "0MG", "YN 0MG"],
+                        options=["Regular", "YN", "MG", "YN/MG", "0MG", "YN 0MG", "RYN"],
                     ),
                     "Version Policy": st.column_config.SelectboxColumn(
                         "Version Policy",
@@ -4683,7 +4744,7 @@ def get_sku_detail(sku):
     # Always normalize the version family. The sidebar option controls whether
     # fallback versions may be allocated; it must not erase an explicitly
     # requested YN/MG identity during inventory preparation.
-    for v, idx in [("YN0MG", 4), ("0MG", 3), ("YN", 1), ("MG", 2)]:
+    for v, idx in [("RYN", 5), ("YN0MG", 4), ("0MG", 3), ("YN", 1), ("MG", 2)]:
         for p in ["C-", "B-"]:
             if sku.startswith(p + v):
                 return p + sku[len(p) + len(v):], idx, sku
@@ -5518,7 +5579,7 @@ if inv_files and not df_demand.empty:
         if "Requested Version" not in df_demand.columns:
             df_demand["Requested Version"] = df_demand["SKU"].apply(version_from_sku)
         else:
-            valid_versions = {"Regular", "YN", "MG", "YN/MG", "0MG", "YN 0MG"}
+            valid_versions = {"Regular", "YN", "MG", "YN/MG", "0MG", "YN 0MG", "RYN"}
             df_demand["Requested Version"] = df_demand.apply(
                 lambda row: (
                     str(row.get("Requested Version", "")).strip()
@@ -5586,6 +5647,7 @@ if inv_files and not df_demand.empty:
                     requested_version,
                     version_policy,
                     allow_alternatives=enable_variant_match,
+                    allow_ryn=enable_ryn_match,
                 )
                 allocation_priority = {
                     version_code: index
@@ -5593,7 +5655,7 @@ if inv_files and not df_demand.empty:
                 }
 
                 warehouse_options = []
-                for priority_index, wh in enumerate(warehouse_sequence):
+                for wh in warehouse_sequence:
                     wh_stock = df_inv[df_inv["Warehouse Name"] == wh].copy()
                     availability_by_sku = (
                         wh_stock[
@@ -5603,33 +5665,28 @@ if inv_files and not df_demand.empty:
                         .groupby("Clean_SKU")[col]
                         .sum()
                     )
-                    available = float(
-                        availability_by_sku.apply(
-                            lambda value: allocatable_quantity(
-                                value,
-                                allow_subhalf_case,
-                            )
-                        ).sum()
-                    )
+                    usable_stock = [
+                        allocatable_quantity(
+                            quantity - allocated_stock.get((wh, sku), 0.0),
+                            allow_subhalf_case,
+                        )
+                        for sku, quantity in availability_by_sku.items()
+                    ]
                     warehouse_options.append({
                         "Warehouse": wh,
-                        "Available": available,
-                        "Priority": priority_index,
-                        "Group": warehouse_region(wh),
+                        "Available": sum(usable_stock),
+                        "Whole Cases": sum(
+                            floor_to_shipment_increment(quantity, 1)
+                            for quantity in usable_stock
+                        ),
                     })
 
-                sku_warehouse_sequence = prioritize_fulfillment_warehouses(
-                    rem[demand_key],
-                    warehouse_options,
-                    allow_subhalf_case,
+                sku_warehouse_sequence = select_sku_warehouses(
+                    rem[demand_key], warehouse_options, allow_subhalf_case
                 )
-                if intent.get("preferred_regions") or exact_names:
-                    sku_warehouse_sequence = warehouse_sequence
-                # Use eligible whole cases across all warehouses before
-                # taking partial stock in the original warehouse order.
                 shipment_passes = [
                     (wh, True) for wh in sku_warehouse_sequence
-                ] + [(wh, False) for wh in warehouse_sequence]
+                ] + [(wh, False) for wh in sku_warehouse_sequence]
 
                 for wh, whole_only in shipment_passes:
                     if rem[demand_key] <= 1e-9:
@@ -5679,7 +5736,7 @@ if inv_files and not df_demand.empty:
                         sku_options["Ver_Priority"] == 0
                     ]
                     variant_options = sku_options[
-                        sku_options["Ver_Priority"].isin([1, 2, 3, 4])
+                        sku_options["Ver_Priority"].ne(0)
                     ]
                     n_avail = float(regular_options[allocation_col].sum())
                     n_name = "/".join(
@@ -5727,7 +5784,7 @@ if inv_files and not df_demand.empty:
                             "Allocated Qty": float(allocated_total),
                             "Regular Version Reference":
                                 f"{n_name} (Remain:{n_avail})" if n_avail > 0 else "-",
-                            "YN/MG Version Reference":
+                            "Alternative Version Reference":
                                 f"{v_name} (Remain:{v_avail})" if v_avail > 0 else "-"
                         })
 
@@ -5791,6 +5848,7 @@ if inv_files and not df_demand.empty:
                         requested_version,
                         version_policy,
                         allow_alternatives=enable_variant_match,
+                        allow_ryn=enable_ryn_match,
                     )
                     allowed_inventory = wh_inventory[
                         wh_inventory["Ver_Priority"].isin(allowed_versions)
@@ -5824,10 +5882,40 @@ if inv_files and not df_demand.empty:
             preferred = intent.get("preferred_regions", [])
             selected_priority = list(dict.fromkeys([*preferred, *selected_priority]))
         if intent and not intent.get("allow_split", True):
-            trials = (run_allocation(demand_grouped, selected_priority, name)
-                      for name in included_warehouse_names)
+            def single_warehouse_score(result):
+                shipments, _, remaining = result
+                if shipments.empty:
+                    return sum(remaining.values()), 0
+                whole_cases = (
+                    shipments.groupby(["Original Demand SKU", "Order SKU"])["Quantity"]
+                    .sum()
+                    .apply(lambda quantity: floor_to_shipment_increment(quantity, 1))
+                    .sum()
+                )
+                return sum(remaining.values()), -whole_cases
+
+            if exact_names:
+                trial_order = [
+                    name for code in intent["explicit_warehouses"]
+                    for name in included_warehouse_names if name.upper() == code
+                ]
+            else:
+                trial_order = build_warehouse_sequence(
+                    included_warehouse_names,
+                    selected_priority,
+                    include_storage=include_storage_warehouses,
+                    selected_local_warehouses=selected_local_warehouses,
+                    delivery_method=allocation_delivery_method,
+                    warehouse_policy=warehouse_policy,
+                )
+            trials = (
+                run_allocation(demand_grouped, selected_priority, name)
+                for name in trial_order
+            )
             df_guide_selected, df_logic_selected, rem_selected = min(
-                trials, key=lambda result: sum(result[2].values())
+                trials,
+                key=single_warehouse_score,
+                default=(pd.DataFrame(), pd.DataFrame(), demand_grouped.copy()),
             )
         else:
             df_guide_selected, df_logic_selected, rem_selected = run_allocation(
@@ -5928,6 +6016,7 @@ if inv_files and not df_demand.empty:
                             requested_version,
                             version_policy,
                             allow_alternatives=True,
+                            allow_ryn=enable_ryn_match,
                         )
                         b_stock_df = df_inv[
                             (df_inv["Match_SKU"].str.upper() == target_b_sku)
@@ -5939,6 +6028,7 @@ if inv_files and not df_demand.empty:
                             2: "MG",
                             3: "0MG",
                             4: "YN 0MG",
+                            5: "RYN",
                         }
                         b_stock_df["Version"] = b_stock_df["Ver_Priority"].map(
                             version_labels
