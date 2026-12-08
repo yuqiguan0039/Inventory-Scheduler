@@ -46,6 +46,34 @@ class AllocationPolicyTests(unittest.TestCase):
         )
         self.assertEqual(result, ["TX", "PHX"])
 
+    def test_main_selects_warehouses_by_quantity_count_whole_cases_then_priority(self):
+        select = self.namespace["select_sku_warehouses"]
+        cases = [
+            (1, (0.5, 1, 0), ["PHX"]),
+            (1, (0.5, 0.5, 0), ["TX", "PHX"]),
+            (1, (1, 2, 0), ["TX"]),
+            (1.5, (0.5, 1, 0), ["TX", "PHX"]),
+            (2, (0.5, 1, 0), ["TX", "PHX"]),
+            (3, (1.5, 1.5, 1), ["TX", "PHX"]),
+            (2, (1.5, 0.5, 1), ["TX", "ID"]),
+        ]
+        for demand, stock, expected in cases:
+            with self.subTest(demand=demand, stock=stock):
+                options = [
+                    {"Warehouse": name, "Available": quantity,
+                     "Whole Cases": int(quantity)}
+                    for name, quantity in zip(("TX", "PHX", "ID"), stock)
+                ]
+                self.assertEqual(select(demand, options), expected)
+
+    def test_main_whole_cases_are_counted_per_shippable_sku(self):
+        select = self.namespace["select_sku_warehouses"]
+        options = [
+            {"Warehouse": "TX", "Available": 1, "Whole Cases": 0},
+            {"Warehouse": "PHX", "Available": 1, "Whole Cases": 1},
+        ]
+        self.assertEqual(select(1, options), ["PHX"])
+
     def test_subhalf_shipment_is_only_used_when_enabled(self):
         choose = self.namespace["choose_variant_shipments"]
         options = [{"SKU": "C-TEST", "Priority": 0, "Available": 0.4}]
@@ -60,6 +88,29 @@ class AllocationPolicyTests(unittest.TestCase):
         self.assertEqual(order("Regular", "Preferred", True), [0, 1, 2])
         self.assertEqual(order("YN", "Preferred", True), [1, 0, 2])
         self.assertEqual(order("MG", "Preferred", True), [2, 0, 1])
+
+    def test_ryn_alternative_is_independent_and_off_by_default(self):
+        version_order = self.namespace["version_priority_order"]
+        self.assertEqual(version_order("Regular"), [0, 1, 2])
+        self.assertEqual(version_order("Regular", allow_ryn=True), [0, 1, 2, 5])
+        self.assertEqual(
+            version_order("Regular", allow_alternatives=False, allow_ryn=True),
+            [0, 5],
+        )
+        self.assertEqual(version_order("YN", "Only", allow_ryn=True), [1])
+        self.assertEqual(version_order("YN/MG", "Only", allow_ryn=True), [1, 2])
+        self.assertEqual(version_order("0MG", allow_ryn=True), [3, 4])
+
+    def test_explicit_ryn_keeps_its_version_with_the_switch_off(self):
+        version_order = self.namespace["version_priority_order"]
+        self.assertEqual(version_order("RYN", allow_alternatives=False), [5])
+        self.assertEqual(version_order("RYN", "Only", allow_ryn=True), [5])
+        self.assertEqual(self.namespace["detect_version_request"]("RYN only"), ("RYN", "Only"))
+        self.assertEqual(self.namespace["strip_version_request_words"]("RYN only"), "")
+        for prefix in ("C-", "B-"):
+            sku = f"{prefix}RYNTEST-FLAVOR"
+            self.assertEqual(self.namespace["version_from_sku"](sku), "RYN")
+            self.assertEqual(self.namespace["get_sku_detail"](sku), (f"{prefix}TEST-FLAVOR", 5, sku))
 
     def test_only_variant_policy_excludes_regular_inventory(self):
         order = self.namespace["version_priority_order"]
