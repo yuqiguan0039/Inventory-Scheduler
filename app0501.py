@@ -66,10 +66,24 @@ def create_evaluation_store(supabase_url, supabase_key):
     )
 
 
+def get_supabase_settings():
+    """Read Supabase credentials from Replit environment or Streamlit secrets."""
+    try:
+        streamlit_settings = st.secrets.get("supabase", {})
+    except Exception:
+        streamlit_settings = {}
+    return {
+        "url": os.getenv("SUPABASE_URL", "").strip()
+        or str(streamlit_settings.get("url", "")).strip(),
+        "key": os.getenv("SUPABASE_KEY", "").strip()
+        or str(streamlit_settings.get("key", "")).strip(),
+    }
+
+
 def get_evaluation_store():
     """Return the configured evaluation store, or None when unavailable."""
     try:
-        settings = st.secrets["supabase"]
+        settings = get_supabase_settings()
         return create_evaluation_store(
             str(settings["url"]),
             str(settings["key"]),
@@ -122,7 +136,7 @@ def _legacy_render_mock_zoho_books(df_allocations):
         )
         return
     try:
-        project_url = str(st.secrets["supabase"]["url"])
+        project_url = get_supabase_settings()["url"]
         master_data = load_zoho_master_data(
             project_url,
             evaluation_store.client,
@@ -471,7 +485,7 @@ def render_mock_zoho_order_setup():
         )
         return
     try:
-        project_url = str(st.secrets["supabase"]["url"])
+        project_url = get_supabase_settings()["url"]
         master_data = load_zoho_master_data(
             project_url,
             evaluation_store.client,
@@ -3708,7 +3722,7 @@ if evaluation_store is None:
 else:
     try:
         catalog_master_data = load_catalog_master_data(
-            str(st.secrets["supabase"]["url"]),
+            get_supabase_settings()["url"],
             evaluation_store.client,
         )
     except Exception as exc:
@@ -5238,7 +5252,7 @@ if inv_files and not df_demand.empty:
             st.stop()
         try:
             warehouse_policy = load_warehouse_delivery_config(
-                str(st.secrets["supabase"]["url"]),
+                get_supabase_settings()["url"],
                 evaluation_store.client,
             )
         except Exception as exc:
