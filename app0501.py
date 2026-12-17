@@ -1092,6 +1092,18 @@ FLAVOR_TEXT_ALIASES = {
     # The catalog spells this flavor "Fcuking"; customer exports sometimes
     # contain the more natural "Fucking" spelling.
     "WATERMELONFUCKINGFAB": "WATERMELON FCUKING FAB",
+    "BLUEBDRRYJAM": "Blueberry Jam",
+    "LEMONHEAD": "Lemon Heads",
+    "SOURSTRAW": "Sour Straws",
+    "DULACIOUS": "Dualicious",
+    "PJNKBERRYLEMONADE": "Pink Berry Lemonade",
+    "RASBERYJAM": "Raspberry Jam",
+    "BBURAT": "B-Burst",
+    "COOLMONT": "Cool Mint",
+    "FROZENCHERYAPPLE": "Frozen Cherry Apple",
+    "ONGBLOWBURST": "OMG B-Burst",
+    "TOBACO": "Tobacco",
+    "WATERMELONFCUKING": "Watermelon Fcuking Fab",
     "BANGUNSTRAWBERRY": "BANGIN STRAWBERRY",
     "BANGINGWATERMELON": "BANGIN WATERMELON",
 }
@@ -1620,6 +1632,12 @@ def normalize_product_header_key(value, preserve_trailing_number=False):
         text,
         flags=re.IGNORECASE,
     )
+    # The 35K X-Cube pod is sold under the Crystal Pod catalog family.
+    if re.fullmatch(r"(?:OFF\s*STAMP\s+)?X[ -]?CUBE\s+PODS?\s+(?:\(CRYSTAL\)\s+)?(?:35\s*K|35000)", text, re.I):
+        return "XCUBECRYSTALPOD"
+    capacity = re.fullmatch(r"LOST\s*MARY\s+(15|35)(?:K|000)", text, re.I)
+    if capacity:
+        return "MT" + capacity.group(1) + "K"
     # PULSE X 2 is a distinct 50K family; do not discard its variant number
     # as if it were a quantity suffix on a generic heading.
     if re.fullmatch(r"PULSE\s*X\s*2", text, flags=re.IGNORECASE):
@@ -1773,10 +1791,17 @@ def resolve_product_header_alias(value):
         normalize_product_header_key(value),
     ]
 
+    shorthand_families = {
+        "SUONON50K": "SUONON DONETE MG_50000",
+        "NEXAULTRA": "NEXA ULTRA II_50000",
+    }
     for alias_key in dict.fromkeys(alias_keys):
         direct_match = PRODUCT_HEADER_ALIASES.get(alias_key)
         if direct_match:
             return direct_match
+
+        if alias_key in shorthand_families:
+            return [shorthand_families[alias_key]]
 
         suffix_keys = [
             candidate
@@ -2011,6 +2036,12 @@ def load_product_catalog(catalog_path):
 
 
 def get_quantity_from_line(line):
+    fraction = re.fullmatch(r"(.+?)\s*:\s*(\d+)\s*/\s*([1-9]\d*)\s*(?:cases?|cs)", str(line).strip(), re.I)
+    if fraction:
+        return int(fraction[2]) / int(fraction[3]), fraction[1].strip()
+    attached = re.fullmatch(r"([A-Za-z][A-Za-z '’-]+?)(\d+(?:\.\d+)?)", str(line).strip())
+    if attached and normalize_match_text(attached[1]) in FLAVOR_TEXT_ALIASES:
+        return float(attached[2]), attached[1]
     zero_marker_match = re.match(
         r"^(?P<text>.+?)\s+(?P<marker>X)\s*$",
         str(line).strip(),
@@ -2312,6 +2343,8 @@ def normalize_flavor_key(value):
     # instead of "Ice" (for example Blue Razz lce). Treat that as catalog
     # normalization, not as a customer alias.
     text = re.sub(r"\bLCE\b", "ICE", text)
+    text = re.sub(r"(?<=[A-Z])\s*\+\s*(?=[A-Z])", " & ", text)
+    text = re.sub(r"\(\s*THERMAL ED\.?\s*\)", "", text)
     text = text.replace("＋", "+").replace("+", " PLUS ")
     components = [
         normalize_match_text(
@@ -2425,6 +2458,24 @@ def parse_known_alias_flavor_blocks(
         ):
             continue
 
+        if current_block and current_block["Mode"] == "direct" and re.fullmatch(r"by (?:box|case)", line, re.I):
+            if current_block["Entries"]:
+                current_block = {**current_block, "Entries": []}
+                blocks.append(current_block)
+            current_block["Prefix"] = "B" if line.lower().endswith("box") else "C"
+            continue
+        if current_block and current_block["Mode"] == "direct":
+            headers = [f["Catalog Header"] for f in current_block["Families"]]
+            if any("NERA FULLVIEW" in h for h in headers):
+                if line.upper() in {"POD", "KIT"}:
+                    line = "NERA " + line
+                elif line.upper() == "YN":
+                    current_block = {**current_block, "Entries": [], "Requested Version": "YN"}
+                    blocks.append(current_block)
+                    continue
+                elif line.upper() in {"CN", "CHINESE VERSION", "INDONESIA VERSION"}:
+                    core = "NERA POD" if " POD" in headers[0] else "NERA KIT"
+                    line = core + (" YN" if line.upper() == "INDONESIA VERSION" else "")
         line_version, line_version_policy = detect_version_request(line)
         stripped_version_line = strip_version_request_words(line)
         alias_source = line
@@ -2525,6 +2576,8 @@ def parse_known_alias_flavor_blocks(
                         })
                     continue
 
+        line = re.sub(r"\s*\((?:TX|PHX|IL|ID)(?:\s+\d+\s*only)?\)", "", line, flags=re.I)
+        line = re.sub(r"\s*\(only world cup version(?:\s+(?:PHX|TX|ID|IL))?\)", " (World Cup)", line, flags=re.I)
         entry_version = line_version
         entry_version_policy = line_version_policy
         flavor_source = stripped_version_line if entry_version and stripped_version_line else line
@@ -2532,14 +2585,15 @@ def parse_known_alias_flavor_blocks(
         # are presentation only and must not turn exact catalog flavors into
         # fuzzy matches.
         flavor_source = re.sub(r"^\s*\d+\s*[.)]\s*", "", flavor_source)
-        quantity, flavor_text = get_quantity_from_line(flavor_source)
-        current_block["Entries"].append({
-            "Input": line,
-            "Flavor": flavor_text if quantity is not None else flavor_source,
-            "Explicit Quantity": quantity,
-            "Requested Version": entry_version,
-            "Version Policy": entry_version_policy,
-        })
+        for part in re.split(r"(?<=\d) [ \t]+(?=[A-Za-z])", flavor_source):
+            quantity, flavor_text = get_quantity_from_line(part)
+            current_block["Entries"].append({
+                "Input": line,
+                "Flavor": flavor_text if quantity is not None else part,
+                "Explicit Quantity": quantity,
+                "Requested Version": entry_version,
+                "Version Policy": entry_version_policy,
+            })
 
     usable_blocks = [
         block for block in blocks
@@ -2566,7 +2620,7 @@ def parse_known_alias_flavor_blocks(
                 header_norm = normalize_match_text(catalog_header)
                 family_df = catalog_df[
                     (catalog_df["Brand Norm"] == header_norm)
-                    & (catalog_df["Prefix"] == "C")
+                    & (catalog_df["Prefix"] == block.get("Prefix", "C"))
                 ].copy()
                 if "Status" in family_df.columns:
                     active_family = family_df[
@@ -2581,6 +2635,10 @@ def parse_known_alias_flavor_blocks(
                 )
                 family_options.append((catalog_header, family_df))
 
+            lemonade_flavors = {
+                normalize_flavor_key(entry["Flavor"]) for entry in block["Entries"]
+                if "LEMONADE" in normalize_word_text(entry["Flavor"]).split()
+            }
             for entry in block["Entries"]:
                 explicit_quantity = entry["Explicit Quantity"]
                 if explicit_quantity is not None:
@@ -2629,7 +2687,7 @@ def parse_known_alias_flavor_blocks(
                     )
                     lemonade_df = catalog_df[
                         (catalog_df["Brand Norm"] == normalize_match_text(lemonade_header))
-                        & (catalog_df["Prefix"] == "C")
+                        & (catalog_df["Prefix"] == block.get("Prefix", "C"))
                     ].copy()
                     if "Status" in lemonade_df.columns:
                         active_lemonade = lemonade_df[
@@ -2660,6 +2718,14 @@ def parse_known_alias_flavor_blocks(
                         family_df["Exact Flavor Key"] == flavor_key
                     ]
                     if exact_flavor.empty and flavor_key:
+                        # Some families spell mint as Mintz or Icey Mintz.
+                        variants = {flavor_key + "Z"} if flavor_key.endswith("MINT") else set()
+                        if flavor_key == "ICYMINT":
+                            variants.add("ICEYMINTZ")
+                        if flavor_key == "TRIPLEBERRY":
+                            variants.add("TRIPLEBERRYICE")
+                        exact_flavor = family_df[family_df["Exact Flavor Key"].isin(variants)]
+                    if exact_flavor.empty and flavor_key:
                         # Catalogs sometimes encode a plus sign as a separate
                         # PLUS token (for example Blackberry Blueberry+), while
                         # customers omit it. Match that suffix only when the
@@ -2686,6 +2752,12 @@ def parse_known_alias_flavor_blocks(
                         matched_header = catalog_header
                         confidence = fuzzy_confidence
 
+                edition_needs_review = (
+                    is_plain_mt35 and "LEMONADE EDITION" in matched_header.upper()
+                    and lemonade_flavors == {"MINTLEMONADE"}
+                )
+                if edition_needs_review:
+                    exact_match = False
                 suggested_sku = "" if best_row is None else str(best_row["SKU"])
                 # Different customer flavors can share the same fuzzy SKU
                 # suggestion.  Deduplicate by the entered flavor, otherwise a
@@ -2700,6 +2772,8 @@ def parse_known_alias_flavor_blocks(
                 if need_review:
                     if exact_match and quantity <= 0:
                         pass
+                    elif edition_needs_review:
+                        reason_parts.append("Confirm Lemonade Edition for this base-family order")
                     elif suggested_sku:
                         reason_parts.append(
                             "Fuzzy flavor guess; confirm before adding to demand"
@@ -2951,6 +3025,19 @@ def parse_demand_with_local_fallback(
     # Clipboard exports sometimes preserve HTML spaces as literal entities;
     # normalize once so every parser sees the same clean text.
     raw_text = normalize_html_space_entities(raw_text)
+    raw_text = "\n".join(
+        line for line in raw_text.splitlines()
+        if not re.search(r"\[\s*crossed out\s*\]\s*$", line, re.I)
+    )
+    if catalog_df is not None and not catalog_df.empty:
+        known_skus = set(catalog_df["SKU"])
+        def join_sku_parts(match):
+            joined = f"{match[1]}-{match[2]}".upper()
+            return joined if joined in known_skus else match[0]
+        raw_text = re.sub(
+            r"(?im)^([CB]-[A-Z0-9]*\d[A-Z0-9]*)[ \t]+([A-Z0-9+]+)\b",
+            join_sku_parts, raw_text,
+        )
     explicit_rows = parse_demand_with_smart_local(raw_text)
     if not explicit_rows:
         explicit_rows = parse_demand_with_regex(raw_text)
@@ -2960,6 +3047,22 @@ def parse_demand_with_local_fallback(
     catalog_review_rows = []
 
     if catalog_df is not None and not catalog_df.empty:
+        # A final family heading with "N each" and no flavor list orders
+        # every active case SKU in that family. Explicit in-stock requests
+        # remain deferred to inventory allocation.
+        lines = raw_text.strip().splitlines()
+        each = re.fullmatch(r"(.+?)\s+(\d+(?:\.\d+)?)\s+each", lines[-1].strip(), re.I) if lines else None
+        if each and float(each[2]) > 0:
+            families = catalog_header_options(resolve_product_header_alias(each[1]))
+            if len(families) == 1:
+                active_cases = catalog_df[
+                    catalog_df["Brand"].eq(families[0])
+                    & catalog_df["Prefix"].eq("C")
+                    & catalog_df["Status"].str.lower().eq("active")
+                ]
+                if not active_cases.empty:
+                    extracted.extend({"SKU": sku, "Quantity": float(each[2])} for sku in active_cases["SKU"])
+                    raw_text = "\n".join(lines[:-1])
         block_result = parse_known_alias_flavor_blocks(
             raw_text, catalog_df, default_quantity=default_quantity
         )

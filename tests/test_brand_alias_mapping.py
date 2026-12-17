@@ -13,6 +13,32 @@ class BrandAliasMappingTests(unittest.TestCase):
         if catalog_error:
             raise RuntimeError(catalog_error)
 
+    def test_box_scope_and_two_flavors_on_one_line(self):
+        rows, _, _ = self.namespace["parse_demand_with_local_fallback"](
+            "Nera Kit\nScary Berry 1  Miami Mint 2\nBy box\nScary Berry 10",
+            self.catalog_df,
+        )
+        self.assertEqual(
+            [(row["SKU"], row["Quantity"]) for row in rows],
+            [("C-LMNFK70-SB", 1), ("C-LMNFK70-MM", 2), ("B-LMNFK70-SB", 10)],
+        )
+
+    def test_spaced_sku_and_crossed_out_line(self):
+        rows, _, _ = self.namespace["parse_demand_with_local_fallback"](
+            "C-GBPX250 DUAL  Dualicious 2\nC-GBPX250-MMT 1 [crossed out]",
+            self.catalog_df,
+        )
+        self.assertEqual(rows, [{"SKU": "C-GBPX250-DUAL", "Quantity": 2}])
+
+    def test_half_case_and_catalog_series_each(self):
+        quantity, flavor = self.namespace["get_quantity_from_line"]("Nana Coconut: 1/2 case")
+        self.assertEqual((quantity, flavor), (0.5, "Nana Coconut"))
+        rows, _, _ = self.namespace["parse_demand_with_local_fallback"](
+            "Nexa ultra 1 each", self.catalog_df,
+        )
+        self.assertEqual(len(rows), 15)
+        self.assertTrue(all(row["SKU"].startswith("C-NUII50-") and row["Quantity"] == 1 for row in rows))
+
     def test_excel_mapping_is_loaded(self):
         aliases = self.namespace["PRODUCT_HEADER_ALIASES"]
         self.assertGreaterEqual(len(aliases), 100)
